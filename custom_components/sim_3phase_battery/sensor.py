@@ -1171,78 +1171,49 @@ class BatteryCoordinator:
         elif mode == MODE_AUTO:
             ps_active_this_cycle = False
 
-            house_reserve_soc = self.data.get("_house_reserve_soc", min_soc + 10.0)
+            # Onafhankelijke prijsclassificatie voor dit uur -- NIET via
+            # plan_action_now/de DP-planner. Dat was precies de koppeling die hier
+            # wordt losgemaakt: de planner blijft intact als 24u-vooruitblik/advies
+            # (plan-card, timeline-card, "Plan Actie Huidig Uur"), maar stuurt de
+            # live dispatch niet meer aan -- dezelfde Victron-ESS-achtige regels
+            # gelden elk cycle, onafhankelijk van wat de planner voor dit uur adviseert.
+            cls_map = self._classify_prices(self.data.get("_price_forecast", []))
+            cls_map_local = {ts.astimezone().hour: cls for ts, cls in cls_map.items()}
+            current_hour_cls = cls_map_local.get(now_local.hour, "normal")
+            is_negative_price = price < PRICE_NEGATIVE_THRESHOLD
+            grid_charge_cheap = is_negative_price or current_hour_cls in ("negative", "cheap")
 
-            plan_action_now = self.data.get("plan_action", "")
-            if price < PRICE_NEGATIVE_THRESHOLD:
-                tariff_cls = "negative"
-            elif "Laden" in plan_action_now:
-                tariff_cls = "cheap"
-            elif "Ontladen" in plan_action_now:
-                tariff_cls = "expensive"
-            else:
-                tariff_cls = "normal"
-
-            plan_is_hold = "Vasthouden" in plan_action_now
+            discharge_floor = min_soc + 2.0
 
             for i in range(3):
                 p_phase = p_net_phases[i]
 
-                if price < PRICE_NEGATIVE_THRESHOLD:
-                    if soc < SOC_CHARGE_MAX:
-                        p_bat_phases[i] = min(inv_max_per_phase, max_charge_w / 3)
-                    continue
-
+                # 1. Zon-overschot -- laden heeft hier altijd voorrang.
                 if p_phase < -100.0 and soc < SOC_CHARGE_MAX:
                     p_bat_phases[i] = min(abs(p_phase), inv_max_per_phase,
                                           max_charge_w / 3)
                     continue
 
-                # Zolang het DP-plan "Vasthouden" adviseert, mag eigenverbruik/PS de
-                # batterij alleen ontladen tot de systeem-berekende huisreserve --
-                # daaronder beschermt het plan iets specifieks (dure periode, PV-tekort)
-                # dat niet zomaar overruled moet worden door een klein beetje huisverbruik.
-                ps_floor = max(ps_min_soc + 2.0, house_reserve_soc) if plan_is_hold else ps_min_soc + 2.0
-                ps_soc_ok = (soc > ps_floor) or (self._ps_active and soc > ps_floor - 1.5)
-                if p_phase > POWER_ACTIVE_THRESHOLD_W and ps_soc_ok:
-                    ps_deliver = min(p_phase, ps_threshold_w,
-                                     inv_max_per_phase, max_discharge_w / 3)
-                    p_bat_phases[i] = -ps_deliver
-                    if ps_deliver > POWER_ACTIVE_THRESHOLD_W:
+                # 2. Laden vanaf het net als secundaire/fallback-prioriteit:
+                #    negatieve prijs = vol vermogen, gewoon goedkoop uur = 60%
+                #    (Victron-stijl "scheduled charge").
+                if grid_charge_cheap and soc < SOC_CHARGE_MAX:
+                    rate = 1.0 if is_negative_price else 0.60
+                    p_bat_phases[i] = min(inv_max_per_phase * rate, max_charge_w / 3)
+                    continue
+
+                # 3. Huisverbruik dekken -- onvoorwaardelijk ontladen zolang boven
+                #    min_soc, geen kunstmatig wattplafond (alleen de echte
+                #    hardware-limiet van omvormer/batterij). Dit is wat 's nachts
+                #    vanzelf domineert zodra regel 1/2 niet van toepassing zijn.
+                soc_ok = (soc > discharge_floor) or (self._ps_active and soc > discharge_floor - 1.5)
+                if p_phase > POWER_ACTIVE_THRESHOLD_W and soc_ok:
+                    deliver = min(p_phase, inv_max_per_phase, max_discharge_w / 3)
+                    p_bat_phases[i] = -deliver
+                    if deliver > POWER_ACTIVE_THRESHOLD_W:
                         ps_active_this_cycle = True
 
-                elif tariff_cls == "cheap" and soc < SOC_CHARGE_MAX:
-                    if not any(p_net_phases[j] > ps_threshold_w
-                               for j in range(3) if j != i):
-                        p_bat_phases[i] = min(
-                            inv_max_per_phase * 0.60,
-                            max_charge_w / 3,
-                        )
-
-                elif tariff_cls == "normal" and soc < house_reserve_soc and soc < SOC_CHARGE_MAX:
-                    p_bat_phases[i] = min(
-                        inv_max_per_phase * 0.25,
-                        max_charge_w / 3,
-                    )
-
-                elif tariff_cls == "expensive" and soc > house_reserve_soc + 5.0 and self.data.get("_arbitrage_depth_pct", 0) > 0:
-                    extra_sell = max(0.0, soc - house_reserve_soc - 5.0)
-                    sell_scale = min(1.0, extra_sell / 20.0)
-                    sell_w = min(
-                        inv_max_per_phase * 0.70 * (self.data.get("_arbitrage_depth_pct", 0) / 25.0) * sell_scale,
-                        max_discharge_w / 3,
-                    )
-                    if sell_w > POWER_ACTIVE_THRESHOLD_W:
-                        p_bat_phases[i] = -sell_w
-                        ps_active_this_cycle = True
-
-                elif soc < ps_min_soc + 2.0 and soc < SOC_CHARGE_MAX:
-                    if not any(p_net_phases[j] > ps_threshold_w
-                               for j in range(3) if j != i):
-                        p_bat_phases[i] = min(
-                            inv_max_per_phase * 0.20,
-                            max_charge_w / 3,
-                        )
+                # 4. Anders: standby -- reserve beschermd, het net dekt het verbruik.
 
             self.data["peak_shaving_actief"] = ps_active_this_cycle
 
@@ -1384,9 +1355,7 @@ class BatteryCoordinator:
             else "Standby"
         )
 
-        _house_res = self.data.get("_house_reserve_soc", min_soc + 10.0)
-        self._update_actie_uitleg(p_total_raw, p_net_phases, price, soc,
-                                   ps_min_soc, min_soc, _house_res)
+        self._update_actie_uitleg(p_total_raw, p_net_phases, price, soc, min_soc)
 
         if (now - self._last_save).total_seconds() >= SAVE_INTERVAL_S:
             self._last_save = now
@@ -1399,16 +1368,15 @@ class BatteryCoordinator:
                 pass
 
     def _update_actie_uitleg(self, p_total_raw, p_net_phases, price,
-                              soc, ps_min_soc, min_soc, house_reserve_soc):
+                              soc, min_soc):
         p_net_total = sum(p_net_phases)
         p_bat = p_total_raw
-        mode  = self.data["mode"]
 
         uitleg = ""
         reden  = ""
         if abs(p_bat) < POWER_ACTIVE_THRESHOLD_W:
-            if soc <= ps_min_soc + 0.2:
-                uitleg  = f"⏸ Batterij in rust — SoC {soc:.0f}% op minimum ({ps_min_soc:.0f}%)"
+            if soc <= min_soc + 0.2:
+                uitleg  = f"⏸ Batterij in rust — SoC {soc:.0f}% op minimum ({min_soc:.0f}%)"
                 reden   = "Batterij beschermt zichzelf. Zodra SoC stijgt boven minimum herstart de sturing."
             elif soc >= 99.0:
                 uitleg  = "⏸ Batterij vol — wacht op verbruik of gunstig verkoopmoment"
@@ -1432,51 +1400,21 @@ class BatteryCoordinator:
                 uitleg = f"☀️ Laden {kw:.1f} kW — PV overschot {pv_kw:.1f} kW vanuit zon"
                 reden  = f"Zonne-energie die anders teruggeleverd zou worden, wordt opgeslagen. Prijs €{price:.4f}/kWh."
 
-            elif soc < ps_min_soc + 2.0:
-                uitleg = f"🔋 Noodlading {kw:.1f} kW — SoC {soc:.0f}% te laag voor eigenverbruik"
-                reden  = (f"Batterij moet boven {ps_min_soc:.0f}% SoC komen om eigenverbruik te kunnen dekken. "
-                          f"Laden op laag vermogen.")
-
             else:
-                plan_actie = self.data.get("plan_action", "")
-                if "goedkoop" in plan_actie.lower() or "dal" in plan_actie.lower():
-                    uitleg = f"💰 Laden {kw:.1f} kW — goedkoop tarief, laden voor duurder uur"
-                    reden  = f"Prijs nu €{price:.4f}/kWh (laag tarief). Opslaan voor hogere prijsperiode."
-                elif "piekuur" in plan_actie.lower():
-                    uitleg = f"💰 Laden {kw:.1f} kW — opladen vóór piekuur"
-                    reden  = f"Prijs nu €{price:.4f}/kWh. Batterij wordt geladen vóór duurder uur."
-                else:
-                    uitleg = f"🔋 Laden {kw:.1f} kW — tarief €{price:.4f}/kWh"
-                    reden  = f"SoC {soc:.0f}% → doel {self.data.get('plan_soc_target', soc):.0f}%."
+                # Door uitsluiting: geen negatieve prijs, geen zon-overschot --
+                # dus moet dit de goedkope-tarief-laadregel zijn (regel 2).
+                uitleg = f"💰 Laden {kw:.1f} kW — goedkoop tarief, laden voor duurder uur"
+                reden  = f"Prijs nu €{price:.4f}/kWh (laag tarief). Opslaan voor hogere prijsperiode."
 
         else:
+            # Door uitsluiting: dit is altijd de eigenverbruik-regel (regel 3) --
+            # ontladen gebeurt alleen nog om huisverbruik te dekken.
             kw = abs(p_bat) / 1000
             huis_kw = max(0.0, p_net_total) / 1000
-            ps_actief = self.data.get("peak_shaving_actief", False)
-
-            if ps_actief and huis_kw > 0.05:
-                bespaard = huis_kw * price
-                if soc > house_reserve_soc + 5.0:
-                    uitleg = (f"🏠+💸 Eigenverbruik {huis_kw:.1f} kW gedekt + verkoop "
-                              f"— SoC {soc:.0f}% boven reserve {house_reserve_soc:.0f}%")
-                    reden  = (f"Batterij dekt huis ({huis_kw:.1f} kW, €{bespaard:.4f}/uur bespaard) "
-                              f"én verkoopt overschot. Prijs €{price:.4f}/kWh.")
-                else:
-                    uitleg = f"🏠 Eigenverbruik — {huis_kw:.1f} kW huis gedekt, net op 0W"
-                    reden  = (f"Batterij levert {kw:.1f} kW aan huis (piekdrempel {self.data.get('peak_shaving_threshold_w',2200)/1000:.1f} kW/fase). "
-                              f"Netimport vermeden. Prijs €{price:.4f}/kWh → besparing ~€{bespaard:.4f}/uur.")
-
-            elif soc > house_reserve_soc + 5.0:
-                plan_actie = self.data.get("plan_action", "")
-                uitleg = (f"💸 Ontladen {kw:.1f} kW — duur uur, SoC {soc:.0f}% boven "
-                          f"reserve {house_reserve_soc:.0f}%")
-                reden  = (f"Prijs €{price:.4f}/kWh (hoog tarief). Batterij verkoopt opgeslagen energie. "
-                          f"Stopt bij SoC {self.data.get('plan_soc_target', min_soc):.0f}%.")
-
-            else:
-                uitleg = f"🏠 Eigenverbruik — {kw:.1f} kW huis gedekt"
-                reden  = (f"Batterij dekt huis verbruik. SoC {soc:.0f}%, "
-                          f"reserve nodig {house_reserve_soc:.0f}%.")
+            bespaard = huis_kw * price
+            uitleg = f"🏠 Eigenverbruik — {huis_kw:.1f} kW huis gedekt vanuit batterij"
+            reden  = (f"Batterij levert {kw:.1f} kW aan het huis (SoC {soc:.0f}%, reserve {min_soc:.0f}%). "
+                      f"Netimport vermeden, besparing ~€{bespaard:.4f}/uur bij €{price:.4f}/kWh.")
 
         self.data["actie_uitleg"] = uitleg
         self.data["actie_reden"]  = reden
@@ -1545,52 +1483,14 @@ class BatteryCoordinator:
         elif active_days >= 7:
             profile_weight = (active_days - 7) / 7
 
-        pv_hourly = self.data.get("_pv_hourly", [0.0] * 24)
-        forecast_slow = self.data.get("_price_forecast", [])
-
         all_profile_vals = [v * 1000 for row in self._profile for v in row if v > 0]
         conservative_w = (sum(all_profile_vals) / len(all_profile_vals)
                           if all_profile_vals else 350.0)
 
-        hours_to_cheap = 8
-        p_cheap_thr_slow = None
-        if forecast_slow:
-            prices_slow = [e.get("price_eur", 0) for e in forecast_slow]
-            ps = sorted(prices_slow)
-            n = len(ps)
-            p_cheap_thr_slow = ps[max(0, int(n * PRICE_PERCENTILE_CHEAP / 100) - 1)]
-            for offset in range(1, 13):
-                h = (now_local.hour + offset) % 24
-                entry = next(
-                    (e for e in forecast_slow
-                     if e.get("hour") and hasattr(e["hour"], "astimezone")
-                     and e["hour"].astimezone().hour == h),
-                    None
-                )
-                if entry and entry.get("price_eur", 999) <= p_cheap_thr_slow:
-                    hours_to_cheap = offset
-                    break
-
-        expected_net_wh = 0.0
-        day_of_week_slow = now_local.weekday()
-        for offset in range(1, hours_to_cheap + 1):
-            h = (now_local.hour + offset) % 24
-            profiel_w = self._profile[day_of_week_slow][h] * 1000
-            if profiel_w < 1.0:
-                profiel_w = conservative_w
-            pv_w = pv_hourly[h] if h < len(pv_hourly) else 0.0
-            net_w = max(0.0, profiel_w - pv_w)
-            expected_net_wh += net_w
-
-        min_soc_conf = float(self._config.get("min_soc", 10.0))
-        house_reserve_raw = min(
-            50.0,
-            (expected_net_wh / max(self._cap_wh, 1)) * 100 + min_soc_conf + 5.0
-        )
-        ps_min_soc_conf = float(self.data.get("peak_shaving_min_soc", 15.0))
-        min_soc_hard = float(self._config.get("min_soc", 10.0))
-        house_reserve = max(house_reserve_raw, ps_min_soc_conf, min_soc_hard)
-        self.data["_house_reserve_soc"] = round(house_reserve, 1)
+        # Victron-ESS-stijl: de huisreserve is simpelweg de geconfigureerde
+        # min_soc, geen forecast meer (zie handle_p1_update voor de nieuwe,
+        # onvoorwaardelijke eigenverbruik-ontlaadregel die hier nu op steunt).
+        self.data["_house_reserve_soc"] = round(float(self._config.get("min_soc", 10.0)), 1)
 
         day_of_week_load = now_local.weekday()
         load_forecast_w = []
