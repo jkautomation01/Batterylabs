@@ -371,6 +371,7 @@ class BatteryCoordinator:
         self._plan_keys_sorted: list = []
         self._dp_building: bool = False
         self._ps_active: bool = False
+        self._soc_full_hold: bool = False
         self._t_bat_internal: float = 20.0
         self._t_inv_internal: list = [25.0, 25.0, 25.0]
         self._pv_forecast_cache: dict = {}
@@ -1185,11 +1186,18 @@ class BatteryCoordinator:
 
             discharge_floor = min_soc + 2.0
 
+            # Hysteresis bij het laadplafond: zodra de batterij de ceiling ooit
+            # heeft geraakt, moet hij eerst weer ~1% zakken (via regel 3, echt
+            # huisverbruik dekken) voordat laden opnieuw mag starten -- anders
+            # vechten regel 2 (laden) en regel 3 (ontladen) elke cycle om en om
+            # zodra de batterij vol genoeg is om de ceiling te raken.
+            charge_ceiling = SOC_CHARGE_MAX - (1.0 if self._soc_full_hold else 0.0)
+
             for i in range(3):
                 p_phase = p_net_phases[i]
 
                 # 1. Zon-overschot -- laden heeft hier altijd voorrang.
-                if p_phase < -100.0 and soc < SOC_CHARGE_MAX:
+                if p_phase < -100.0 and soc < charge_ceiling:
                     p_bat_phases[i] = min(abs(p_phase), inv_max_per_phase,
                                           max_charge_w / 3)
                     continue
@@ -1197,7 +1205,7 @@ class BatteryCoordinator:
                 # 2. Laden vanaf het net als secundaire/fallback-prioriteit:
                 #    negatieve prijs = vol vermogen, gewoon goedkoop uur = 60%
                 #    (Victron-stijl "scheduled charge").
-                if grid_charge_cheap and soc < SOC_CHARGE_MAX:
+                if grid_charge_cheap and soc < charge_ceiling:
                     rate = 1.0 if is_negative_price else 0.60
                     p_bat_phases[i] = min(inv_max_per_phase * rate, max_charge_w / 3)
                     continue
@@ -1216,6 +1224,11 @@ class BatteryCoordinator:
                 # 4. Anders: standby -- reserve beschermd, het net dekt het verbruik.
 
             self.data["peak_shaving_actief"] = ps_active_this_cycle
+
+            if soc >= SOC_CHARGE_MAX:
+                self._soc_full_hold = True
+            elif soc < SOC_CHARGE_MAX - 1.0:
+                self._soc_full_hold = False
 
         else:
             ps_active_this_cycle = False
