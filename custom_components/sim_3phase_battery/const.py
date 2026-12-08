@@ -63,6 +63,7 @@ SOLAR_GAUSS_SIGMA = 3.0
 # ---------------------------------------------------------------------------
 DC_VOLTAGE_MIN = 44.5
 POWER_ACTIVE_THRESHOLD_W = 5.0
+SOLAR_SURPLUS_PHASE_THRESHOLD_W = 10.0
 INV_THERMAL_RESISTANCE = 110.0
 
 # ---------------------------------------------------------------------------

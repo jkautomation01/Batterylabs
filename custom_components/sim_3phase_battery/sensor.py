@@ -26,7 +26,7 @@ from .const import (
     OPTIMIZER_SOLAR_SURPLUS_THRESHOLD_W, SOLAR_GAUSS_PEAK_HOUR, SOLAR_GAUSS_SIGMA,
     PRICE_SPREAD_MIN_EUR, PRICE_SPREAD_MAX_EUR, PRICE_SPREAD_MAX_DEPTH_PCT,
     FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_TARIFF_DEFAULT_EUR,
-    DC_VOLTAGE_MIN, POWER_ACTIVE_THRESHOLD_W, INV_THERMAL_RESISTANCE,
+    DC_VOLTAGE_MIN, POWER_ACTIVE_THRESHOLD_W, SOLAR_SURPLUS_PHASE_THRESHOLD_W, INV_THERMAL_RESISTANCE,
     SOH_WARNING_THRESHOLD, TEMP_BAT_WARNING_HIGH, TEMP_BAT_CAUTION_LOW,
     MODE_AUTO, MODE_FORCE, ALL_MODES,
     PROFILE_STATUS_LEARNING, PROFILE_STATUS_ACTIVE_LIMITED, PROFILE_STATUS_ACTIVE_RELIABLE,
@@ -1197,7 +1197,7 @@ class BatteryCoordinator:
                 p_phase = p_net_phases[i]
 
                 # 1. Zon-overschot -- laden heeft hier altijd voorrang.
-                if p_phase < -100.0 and soc < charge_ceiling:
+                if p_phase < -SOLAR_SURPLUS_PHASE_THRESHOLD_W and soc < charge_ceiling:
                     p_bat_phases[i] = min(abs(p_phase), inv_max_per_phase,
                                           max_charge_w / 3)
                     continue
@@ -1408,7 +1408,7 @@ class BatteryCoordinator:
                 uitleg = f"⚡ Laden {kw:.1f} kW — prijs NEGATIEF, net betaalt voor afname"
                 reden  = f"Stroomprijs €{price:.4f}/kWh. Maximaal laden is nu voordelig."
 
-            elif p_net_total < -100:
+            elif p_net_total < -SOLAR_SURPLUS_PHASE_THRESHOLD_W:
                 pv_kw = abs(p_net_total) / 1000
                 uitleg = f"☀️ Laden {kw:.1f} kW — PV overschot {pv_kw:.1f} kW vanuit zon"
                 reden  = f"Zonne-energie die anders teruggeleverd zou worden, wordt opgeslagen. Prijs €{price:.4f}/kWh."
