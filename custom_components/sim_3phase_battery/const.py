@@ -33,6 +33,7 @@ ZONNEPLAN_PRICE_DIVISOR = 10_000_000  # millionths van euro per kWh
 PRICE_PERCENTILE_CHEAP = 30
 PRICE_PERCENTILE_EXPENSIVE = 70
 PRICE_NEGATIVE_THRESHOLD = 0.0
+CHEAP_BLOCK_MAX_HOURS = 6
 
 # Spread-arbitrage: verschil tussen duurste en goedkoopste uur van de dag.
 # Onder de drempel is arbitrage de cyclus-slijtage niet waard -> vasthouden.
@@ -64,6 +65,7 @@ SOLAR_GAUSS_SIGMA = 3.0
 DC_VOLTAGE_MIN = 44.5
 POWER_ACTIVE_THRESHOLD_W = 5.0
 SOLAR_SURPLUS_PHASE_THRESHOLD_W = 10.0
+CHARGE_RAMP_W_PER_S = 300.0
 INV_THERMAL_RESISTANCE = 110.0
 
 # ---------------------------------------------------------------------------

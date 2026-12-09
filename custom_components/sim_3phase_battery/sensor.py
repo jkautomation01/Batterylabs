@@ -375,6 +375,7 @@ class BatteryCoordinator:
         self._dp_building: bool = False
         self._ps_active: bool = False
         self._soc_full_hold: bool = False
+        self._charge_ramp_w: list = [0.0, 0.0, 0.0]
         self._t_bat_internal: float = 20.0
         self._t_inv_internal: list = [25.0, 25.0, 25.0]
         self._pv_forecast_cache: dict = {}
@@ -745,6 +746,33 @@ class BatteryCoordinator:
             local_hour = dt.astimezone().hour
             result[dt] = hour_cls.get(local_hour, "normal")
         return result
+
+    def _estimate_charge_hours_needed(self, soc: float, cap_wh_effective: float,
+                                       inv_max_per_phase: float, max_charge_w: float) -> int:
+        remaining_pct = max(0.0, 99.9 - soc)
+        if remaining_pct <= 0:
+            return 0
+        needed_wh = remaining_pct / 100.0 * cap_wh_effective
+        charge_rate_w = min(inv_max_per_phase * 3, max_charge_w) * 0.60
+        if charge_rate_w <= 0:
+            return CHEAP_BLOCK_MAX_HOURS
+        return max(1, min(CHEAP_BLOCK_MAX_HOURS, math.ceil(needed_wh / charge_rate_w)))
+
+    def _find_cheapest_block_hours(self, forecast: list, needed_hours: int) -> set:
+        if not forecast or needed_hours <= 0:
+            return set()
+        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        entries = sorted((e for e in forecast if e["hour"] >= now_utc), key=lambda e: e["hour"])
+        n = len(entries)
+        if n == 0:
+            return set()
+        needed_hours = min(needed_hours, n)
+        best_sum, best_start = None, 0
+        for start in range(0, n - needed_hours + 1):
+            total = sum(e["price_eur"] for e in entries[start:start + needed_hours])
+            if best_sum is None or total < best_sum:
+                best_sum, best_start = total, start
+        return {e["hour"] for e in entries[best_start:best_start + needed_hours]}
 
     def _get_pv_hourly_forecast(self) -> list:
         if not self._config.get("pv_present", False):
@@ -1124,6 +1152,16 @@ class BatteryCoordinator:
             return {}
         return self._plan.get(dt_utc.astimezone().hour, {})
 
+    def _ramp_charge(self, i: int, target_w: float, dt: float) -> float:
+        prev = self._charge_ramp_w[i]
+        max_step = CHARGE_RAMP_W_PER_S * dt
+        if target_w >= prev:
+            new = min(target_w, prev + max_step)
+        else:
+            new = max(target_w, prev - max_step)
+        self._charge_ramp_w[i] = new
+        return new
+
     async def handle_p1_update(self, event=None):
         now = datetime.now()
         now_local = now.astimezone()
@@ -1181,11 +1219,18 @@ class BatteryCoordinator:
             # (plan-card, timeline-card, "Plan Actie Huidig Uur"), maar stuurt de
             # live dispatch niet meer aan -- dezelfde Victron-ESS-achtige regels
             # gelden elk cycle, onafhankelijk van wat de planner voor dit uur adviseert.
-            cls_map = self._classify_prices(self.data.get("_price_forecast", []))
-            cls_map_local = {ts.astimezone().hour: cls for ts, cls in cls_map.items()}
-            current_hour_cls = cls_map_local.get(now_local.hour, "normal")
+            contract_type = self._config.get("contract_type", CONTRACT_DYNAMIC)
             is_negative_price = price < PRICE_NEGATIVE_THRESHOLD
-            grid_charge_cheap = is_negative_price or current_hour_cls in ("negative", "cheap")
+            if contract_type == CONTRACT_FIXED:
+                cls_map = self._classify_prices(self.data.get("_price_forecast", []))
+                cls_map_local = {ts.astimezone().hour: cls for ts, cls in cls_map.items()}
+                current_hour_cls = cls_map_local.get(now_local.hour, "normal")
+                grid_charge_cheap = is_negative_price or current_hour_cls in ("negative", "cheap")
+            else:
+                needed_hours = self._estimate_charge_hours_needed(soc, cap_wh_effective, inv_max_per_phase, max_charge_w)
+                cheap_block_hours = self._find_cheapest_block_hours(self.data.get("_price_forecast", []), needed_hours)
+                current_hour_ts = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+                grid_charge_cheap = is_negative_price or current_hour_ts in cheap_block_hours
 
             discharge_floor = min_soc + 2.0
 
@@ -1201,8 +1246,9 @@ class BatteryCoordinator:
 
                 # 1. Zon-overschot -- laden heeft hier altijd voorrang.
                 if p_phase < -SOLAR_SURPLUS_PHASE_THRESHOLD_W and soc < charge_ceiling:
-                    p_bat_phases[i] = min(abs(p_phase), inv_max_per_phase,
-                                          max_charge_w / 3)
+                    target = min(abs(p_phase), inv_max_per_phase,
+                                 max_charge_w / 3)
+                    p_bat_phases[i] = self._ramp_charge(i, target, dt)
                     continue
 
                 # 2. Laden vanaf het net als secundaire/fallback-prioriteit:
@@ -1210,13 +1256,15 @@ class BatteryCoordinator:
                 #    (Victron-stijl "scheduled charge").
                 if grid_charge_cheap and soc < charge_ceiling:
                     rate = 1.0 if is_negative_price else 0.60
-                    p_bat_phases[i] = min(inv_max_per_phase * rate, max_charge_w / 3)
+                    target = min(inv_max_per_phase * rate, max_charge_w / 3)
+                    p_bat_phases[i] = self._ramp_charge(i, target, dt)
                     continue
 
                 # 3. Huisverbruik dekken -- onvoorwaardelijk ontladen zolang boven
                 #    min_soc, geen kunstmatig wattplafond (alleen de echte
                 #    hardware-limiet van omvormer/batterij). Dit is wat 's nachts
                 #    vanzelf domineert zodra regel 1/2 niet van toepassing zijn.
+                self._charge_ramp_w[i] = 0.0
                 soc_ok = (soc > discharge_floor) or (self._ps_active and soc > discharge_floor - 1.5)
                 if p_phase > POWER_ACTIVE_THRESHOLD_W and soc_ok:
                     deliver = min(p_phase, inv_max_per_phase, max_discharge_w / 3)
