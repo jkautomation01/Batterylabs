@@ -819,9 +819,11 @@ class BatteryCoordinator:
                 best_sum, best_start = total, start
         return {e["hour"] for e in entries[best_start:best_start + needed_hours]}
 
-    def _format_windows(self, charge_hours: set, sell_hours: set) -> str:
+    def _format_windows(self, charge_hours: set, sell_hours: set, step: timedelta) -> str:
         """Tesla-smart-charging-stijl samenvatting van de geplande laad- en
-        verkoopvensters: per dag gegroepeerd, aaneengesloten uren samengevoegd."""
+        verkoopvensters: per dag gegroepeerd, aaneengesloten stappen samengevoegd.
+        'step' is de resolutie van de prijsdata (kwartier of uur) -- zonder dit
+        zouden aaneengesloten kwartieren niet worden samengevoegd tot één venster."""
         if not charge_hours and not sell_hours:
             return "Geen vensters gepland"
 
@@ -833,7 +835,7 @@ class BatteryCoordinator:
         ranges = []
         for ts, kind in entries:
             local = ts.astimezone()
-            if ranges and ranges[-1][2] == kind and local - ranges[-1][1] == timedelta(hours=1):
+            if ranges and ranges[-1][2] == kind and local - ranges[-1][1] == step:
                 ranges[-1] = (ranges[-1][0], local, kind)
             else:
                 ranges.append((local, local, kind))
@@ -1331,7 +1333,12 @@ class BatteryCoordinator:
             sell_soc_ok = (soc > sell_reserve_soc) or (self._sell_active and soc > sell_reserve_soc - 1.5)
             sell_active = sell_enabled and sell_timeslot_active and sell_soc_ok
 
-            self.data["laad_verkoop_vensters"] = self._format_windows(cheap_block_hours, expensive_block_hours)
+            if contract_type == CONTRACT_FIXED:
+                window_step = timedelta(hours=1)
+            else:
+                _fc_sorted = sorted(self.data.get("_price_forecast", []), key=lambda e: e["hour"])
+                window_step = (_fc_sorted[1]["hour"] - _fc_sorted[0]["hour"]) if len(_fc_sorted) >= 2 else timedelta(hours=1)
+            self.data["laad_verkoop_vensters"] = self._format_windows(cheap_block_hours, expensive_block_hours, window_step)
             discharge_floor = min_soc + 2.0
 
             # Hysteresis bij het laadplafond: zodra de batterij de ceiling ooit
