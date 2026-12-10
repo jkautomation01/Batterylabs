@@ -66,16 +66,15 @@ def _detect_step_hours(forecast: list) -> float:
 async def async_setup_entry(hass, config_entry, async_add_entities):
     coordinator = hass.data[DOMAIN][config_entry.entry_id]
 
-    # Alleen de sensoren/controls die een echt commercieel batterij-/omvormersysteem
-    # (Tesla Powerwall, Sigenergy, AlphaESS-stijl app) ook zou tonen staan hier.
-    # Alle overige diagnostische/simulator-sensoren (DC-waarden, per-fase inverter
-    # data, score-/advies-engine, forecast-leren, etc.) zijn hier verwijderd --
-    # de onderliggende berekeningen in de coordinator blijven gewoon doorlopen,
-    # alleen de entiteiten zijn weg. Een paar sensoren die de bestaande dashboard-
-    # kaarten (batterylabs-plan-card, batterylabs-timeline-card, batterylabs-
-    # battery-card) nog rechtstreeks uitlezen blijven daarom wel bestaan, maar
-    # met enabled=False (verborgen, niet verwijderd) zodat die kaarten gewoon
-    # blijven werken.
+    # Basisset: de sensoren/controls die een echt commercieel batterij-/omvormer-
+    # systeem (Tesla Powerwall, Sigenergy, AlphaESS-stijl app) ook zou tonen.
+    # Score-/advies-engine en forecast-leren hebben geen eigen entiteiten; die
+    # berekeningen lopen in de coordinator gewoon door. Sensoren die de dashboard-
+    # kaarten (batterylabs-plan-card, -timeline-card, -battery-card) rechtstreeks
+    # uitlezen bestaan met enabled=False (verborgen, niet verwijderd).
+    # Sinds 5.1.0 zijn de per-fase en DC-bus waarden weer als entiteit ontsloten
+    # voor de energy-topology-card: Netto P1 L1-L3 (Sim), DC Spanning, DC Stroom,
+    # Inverter L1-L3 Temperatuur en Inverter L1-L3 Status.
     sensors = [
         BatterySensor(coordinator, "SoC", "soc", PERCENTAGE, SensorDeviceClass.BATTERY),
         BatterySensor(coordinator, "Batterij Vermogen Totaal", "p_total", UnitOfPower.WATT, SensorDeviceClass.POWER),
@@ -102,6 +101,18 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         BatterySensor(coordinator, "PV Verwacht Vandaag", "pv_forecast_today_kwh", UnitOfEnergy.KILO_WATT_HOUR, None, enabled=False),
         BatterySensor(coordinator, "Restcapaciteit", "restcapaciteit_kwh", UnitOfEnergy.KILO_WATT_HOUR, None, enabled=False),
         BatterySensor(coordinator, "Huisreserve SoC", "_house_reserve_soc", PERCENTAGE, None, enabled=False),
+        # Per-fase en DC-bus waarden (energy-topology-card), sinds 5.1.0
+        BatterySensor(coordinator, "Netto P1 L1 (Sim)", "sim_p1", UnitOfPower.WATT, SensorDeviceClass.POWER),
+        BatterySensor(coordinator, "Netto P1 L2 (Sim)", "sim_p2", UnitOfPower.WATT, SensorDeviceClass.POWER),
+        BatterySensor(coordinator, "Netto P1 L3 (Sim)", "sim_p3", UnitOfPower.WATT, SensorDeviceClass.POWER),
+        BatterySensor(coordinator, "DC Spanning", "v_dc", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE),
+        BatterySensor(coordinator, "DC Stroom", "i_dc", UnitOfElectricCurrent.AMPERE, SensorDeviceClass.CURRENT),
+        BatterySensor(coordinator, "Inverter L1 Temperatuur", "t_inv1", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
+        BatterySensor(coordinator, "Inverter L2 Temperatuur", "t_inv2", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
+        BatterySensor(coordinator, "Inverter L3 Temperatuur", "t_inv3", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
+        BatteryInverterStatusSensor(coordinator, "L1", "inv_l1_stat"),
+        BatteryInverterStatusSensor(coordinator, "L2", "inv_l2_stat"),
+        BatteryInverterStatusSensor(coordinator, "L3", "inv_l3_stat"),
     ]
 
     async_add_entities(sensors)
@@ -1242,11 +1253,15 @@ class BatteryCoordinator:
             # zodra de batterij vol genoeg is om de ceiling te raken.
             charge_ceiling = SOC_CHARGE_MAX - (1.0 if self._soc_full_hold else 0.0)
 
+            house_has_solar_surplus = p_net_real < -SOLAR_SURPLUS_PHASE_THRESHOLD_W
+
             for i in range(3):
                 p_phase = p_net_phases[i]
 
-                # 1. Zon-overschot -- laden heeft hier altijd voorrang.
-                if p_phase < -SOLAR_SURPLUS_PHASE_THRESHOLD_W and soc < charge_ceiling:
+                # 1. Zon-overschot -- laden heeft hier altijd voorrang, maar alleen als
+                #    het huis als geheel exporteert (anders is een enkele exporterende fase
+                #    bij een onbalans tussen fasen geen echt PV-overschot).
+                if house_has_solar_surplus and p_phase < -SOLAR_SURPLUS_PHASE_THRESHOLD_W and soc < charge_ceiling:
                     target = min(abs(p_phase), inv_max_per_phase,
                                  max_charge_w / 3)
                     p_bat_phases[i] = self._ramp_charge(i, target, dt)
@@ -1945,7 +1960,7 @@ def _device_info(coordinator) -> dict:
         "name": "BatteryLabs Systeem",
         "manufacturer": "BatteryLabs",
         "model": "Smart 3-Phase Simulator",
-        "sw_version": "4.0.0",
+        "sw_version": "5.1.0",
     }
 
 
