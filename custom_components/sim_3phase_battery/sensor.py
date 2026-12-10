@@ -28,6 +28,7 @@ from .const import (
     FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_TARIFF_DEFAULT_EUR,
     DC_VOLTAGE_MIN, POWER_ACTIVE_THRESHOLD_W, SOLAR_SURPLUS_PHASE_THRESHOLD_W, INV_THERMAL_RESISTANCE,
     CHARGE_RAMP_W_PER_S, CHEAP_BLOCK_MAX_HOURS, SELL_BLOCK_MAX_HOURS,
+    FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT, GRID_VOLTAGE_V,
     SOH_WARNING_THRESHOLD, TEMP_BAT_WARNING_HIGH, TEMP_BAT_CAUTION_LOW,
     MODE_AUTO, MODE_FORCE, ALL_MODES,
     PROFILE_STATUS_LEARNING, PROFILE_STATUS_ACTIVE_LIMITED, PROFILE_STATUS_ACTIVE_RELIABLE,
@@ -770,7 +771,9 @@ class BatteryCoordinator:
         if remaining_pct <= 0:
             return 0
         needed_wh = remaining_pct / 100.0 * cap_wh_effective
-        charge_rate_w = min(inv_max_per_phase * 3, max_charge_w) * 0.60
+        fuse_capacity_w = (float(self._config.get("fuse_ampere", FUSE_AMPERE_DEFAULT)) * GRID_VOLTAGE_V * 3
+                           * (float(self._config.get("fuse_safety_pct", FUSE_SAFETY_PCT_DEFAULT)) / 100.0))
+        charge_rate_w = min(inv_max_per_phase * 3, max_charge_w, fuse_capacity_w) * 0.60
         if charge_rate_w <= 0:
             return CHEAP_BLOCK_MAX_HOURS
         return max(1, min(CHEAP_BLOCK_MAX_HOURS, math.ceil(needed_wh / charge_rate_w)))
@@ -783,13 +786,14 @@ class BatteryCoordinator:
         n = len(entries)
         if n == 0:
             return set()
-        needed_hours = min(needed_hours, n)
+        entries_per_hour = max(1, round(1.0 / _detect_step_hours(entries)))
+        needed_entries = min(needed_hours * entries_per_hour, n)
         best_sum, best_start = None, 0
-        for start in range(0, n - needed_hours + 1):
-            total = sum(e["price_eur"] for e in entries[start:start + needed_hours])
+        for start in range(0, n - needed_entries + 1):
+            total = sum(e["price_eur"] for e in entries[start:start + needed_entries])
             if best_sum is None or total < best_sum:
                 best_sum, best_start = total, start
-        return {e["hour"] for e in entries[best_start:best_start + needed_hours]}
+        return {e["hour"] for e in entries[best_start:best_start + needed_entries]}
 
     def _estimate_sell_hours_available(self, soc: float, cap_wh_effective: float,
                                         inv_max_per_phase: float, max_discharge_w: float,
@@ -811,13 +815,14 @@ class BatteryCoordinator:
         n = len(entries)
         if n == 0:
             return set()
-        needed_hours = min(needed_hours, n)
+        entries_per_hour = max(1, round(1.0 / _detect_step_hours(entries)))
+        needed_entries = min(needed_hours * entries_per_hour, n)
         best_sum, best_start = None, 0
-        for start in range(0, n - needed_hours + 1):
-            total = sum(e["price_eur"] for e in entries[start:start + needed_hours])
+        for start in range(0, n - needed_entries + 1):
+            total = sum(e["price_eur"] for e in entries[start:start + needed_entries])
             if best_sum is None or total > best_sum:
                 best_sum, best_start = total, start
-        return {e["hour"] for e in entries[best_start:best_start + needed_hours]}
+        return {e["hour"] for e in entries[best_start:best_start + needed_entries]}
 
     def _format_windows(self, charge_hours: set, sell_hours: set, step: timedelta) -> str:
         """Tesla-smart-charging-stijl samenvatting van de geplande laad- en
@@ -1350,6 +1355,12 @@ class BatteryCoordinator:
 
             house_has_solar_surplus = p_net_real < -SOLAR_SURPLUS_PHASE_THRESHOLD_W
 
+            # Hoofdzekering-bescherming: per fase mag huislast + batterijlading
+            # nooit boven dit vermogen komen (fuse_ampere * 230V * veiligheidsmarge).
+            fuse_capacity_w_per_phase = (
+                float(self._config.get("fuse_ampere", FUSE_AMPERE_DEFAULT)) * GRID_VOLTAGE_V
+                * (float(self._config.get("fuse_safety_pct", FUSE_SAFETY_PCT_DEFAULT)) / 100.0))
+
             for i in range(3):
                 p_phase = p_net_phases[i]
 
@@ -1368,6 +1379,8 @@ class BatteryCoordinator:
                 if grid_charge_cheap and soc < charge_ceiling:
                     rate = 1.0 if is_negative_price else 0.60
                     target = min(inv_max_per_phase * rate, max_charge_w / 3)
+                    fuse_headroom_w = max(0.0, fuse_capacity_w_per_phase - max(0.0, p_phase))
+                    target = min(target, fuse_headroom_w)
                     p_bat_phases[i] = self._ramp_charge(i, target, dt)
                     continue
 

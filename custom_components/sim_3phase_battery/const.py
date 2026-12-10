@@ -34,6 +34,12 @@ PRICE_PERCENTILE_CHEAP = 30
 PRICE_PERCENTILE_EXPENSIVE = 70
 PRICE_NEGATIVE_THRESHOLD = 0.0
 CHEAP_BLOCK_MAX_HOURS = 6
+
+# Hoofdzekering-bescherming: laadvermogen wordt begrensd zodat huislast +
+# batterijlading per fase nooit boven dit percentage van de zekeringswaarde komt.
+FUSE_AMPERE_DEFAULT = 25.0
+FUSE_SAFETY_PCT_DEFAULT = 90.0
+GRID_VOLTAGE_V = 230.0
 SELL_BLOCK_MAX_HOURS = 4
 
 # Spread-arbitrage: verschil tussen duurste en goedkoopste uur van de dag.

@@ -21,7 +21,7 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 
-from .const import DOMAIN, FEED_IN_TARIFF_DEFAULT_EUR
+from .const import DOMAIN, FEED_IN_TARIFF_DEFAULT_EUR, FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT
 from .hardware_profiles import PYLONTECH_PROFILES, VICTRON_PROFILES
 
 
@@ -72,6 +72,12 @@ def _schema_hardware(defaults: dict) -> vol.Schema:
         ),
         vol.Required("sell_reserve_soc", default=float(defaults.get("sell_reserve_soc", 30.0))): selector.NumberSelector(
             selector.NumberSelectorConfig(min=15, max=70, step=1, unit_of_measurement="%", mode=selector.NumberSelectorMode.SLIDER)
+        ),
+        vol.Required("fuse_ampere", default=float(defaults.get("fuse_ampere", FUSE_AMPERE_DEFAULT))): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=10, max=63, step=1, unit_of_measurement="A", mode=selector.NumberSelectorMode.SLIDER)
+        ),
+        vol.Required("fuse_safety_pct", default=float(defaults.get("fuse_safety_pct", FUSE_SAFETY_PCT_DEFAULT))): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=70, max=100, step=5, unit_of_measurement="%", mode=selector.NumberSelectorMode.SLIDER)
         ),
         vol.Optional("system_cost_euro", default=float(defaults.get("system_cost_euro", 0.0))): selector.NumberSelector(
             selector.NumberSelectorConfig(min=0, max=100000, step=500, unit_of_measurement="€", mode=selector.NumberSelectorMode.BOX)
@@ -128,6 +134,8 @@ def _process_collected(data: dict) -> dict:
     processed["system_cost_euro"] = float(data.get("system_cost_euro", 0.0))
     processed["fixed_price_eur"] = float(data.get("fixed_price_eur", 0.25))
     processed["feed_in_tariff_eur"] = float(data.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
+    processed["fuse_ampere"] = float(data.get("fuse_ampere", FUSE_AMPERE_DEFAULT))
+    processed["fuse_safety_pct"] = float(data.get("fuse_safety_pct", FUSE_SAFETY_PCT_DEFAULT))
 
     processed.setdefault("temp_sensor", "")
     processed.setdefault("zonneplan_sensor", "")
