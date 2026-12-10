@@ -27,7 +27,7 @@ from .const import (
     PRICE_SPREAD_MIN_EUR, PRICE_SPREAD_MAX_EUR, PRICE_SPREAD_MAX_DEPTH_PCT,
     FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_TARIFF_DEFAULT_EUR,
     DC_VOLTAGE_MIN, POWER_ACTIVE_THRESHOLD_W, SOLAR_SURPLUS_PHASE_THRESHOLD_W, INV_THERMAL_RESISTANCE,
-    CHARGE_RAMP_W_PER_S, CHEAP_BLOCK_MAX_HOURS,
+    CHARGE_RAMP_W_PER_S, CHEAP_BLOCK_MAX_HOURS, SELL_BLOCK_MAX_HOURS,
     SOH_WARNING_THRESHOLD, TEMP_BAT_WARNING_HIGH, TEMP_BAT_CAUTION_LOW,
     MODE_AUTO, MODE_FORCE, ALL_MODES,
     PROFILE_STATUS_LEARNING, PROFILE_STATUS_ACTIVE_LIMITED, PROFILE_STATUS_ACTIVE_RELIABLE,
@@ -101,6 +101,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         BatterySensor(coordinator, "PV Verwacht Vandaag", "pv_forecast_today_kwh", UnitOfEnergy.KILO_WATT_HOUR, None, enabled=False),
         BatterySensor(coordinator, "Restcapaciteit", "restcapaciteit_kwh", UnitOfEnergy.KILO_WATT_HOUR, None, enabled=False),
         BatterySensor(coordinator, "Huisreserve SoC", "_house_reserve_soc", PERCENTAGE, None, enabled=False),
+        BatteryTextSensor(coordinator, "Verkoop Actief", "verkoop_actief", "mdi:cash-multiple", enabled=False),
         # Per-fase en DC-bus waarden (energy-topology-card), sinds 5.1.0
         BatterySensor(coordinator, "Netto P1 L1 (Sim)", "sim_p1", UnitOfPower.WATT, SensorDeviceClass.POWER),
         BatterySensor(coordinator, "Netto P1 L2 (Sim)", "sim_p2", UnitOfPower.WATT, SensorDeviceClass.POWER),
@@ -388,6 +389,7 @@ class BatteryCoordinator:
         self._ps_active: bool = False
         self._soc_full_hold: bool = False
         self._charge_ramp_w: list = [0.0, 0.0, 0.0]
+        self._sell_active: bool = False
         self._t_bat_internal: float = 20.0
         self._t_inv_internal: list = [25.0, 25.0, 25.0]
         self._pv_forecast_cache: dict = {}
@@ -420,6 +422,7 @@ class BatteryCoordinator:
             "peak_shaving_threshold_w": 2200.0,
             "peak_shaving_min_soc": 15.0,
             "peak_shaving_actief": False,
+            "verkoop_actief": False,
             "_house_reserve_soc": 0.0,
             "_arbitrage_depth_pct": 0.0,
             "cycle_budget_per_day": 1.5,
@@ -783,6 +786,34 @@ class BatteryCoordinator:
         for start in range(0, n - needed_hours + 1):
             total = sum(e["price_eur"] for e in entries[start:start + needed_hours])
             if best_sum is None or total < best_sum:
+                best_sum, best_start = total, start
+        return {e["hour"] for e in entries[best_start:best_start + needed_hours]}
+
+    def _estimate_sell_hours_available(self, soc: float, cap_wh_effective: float,
+                                        inv_max_per_phase: float, max_discharge_w: float,
+                                        sell_reserve_soc: float) -> int:
+        available_pct = max(0.0, soc - sell_reserve_soc)
+        if available_pct <= 0:
+            return 0
+        available_wh = available_pct / 100.0 * cap_wh_effective
+        discharge_rate_w = min(inv_max_per_phase * 3, max_discharge_w)
+        if discharge_rate_w <= 0:
+            return 0
+        return max(1, min(SELL_BLOCK_MAX_HOURS, math.ceil(available_wh / discharge_rate_w)))
+
+    def _find_most_expensive_block_hours(self, forecast: list, needed_hours: int) -> set:
+        if not forecast or needed_hours <= 0:
+            return set()
+        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        entries = sorted((e for e in forecast if e["hour"] >= now_utc), key=lambda e: e["hour"])
+        n = len(entries)
+        if n == 0:
+            return set()
+        needed_hours = min(needed_hours, n)
+        best_sum, best_start = None, 0
+        for start in range(0, n - needed_hours + 1):
+            total = sum(e["price_eur"] for e in entries[start:start + needed_hours])
+            if best_sum is None or total > best_sum:
                 best_sum, best_start = total, start
         return {e["hour"] for e in entries[best_start:best_start + needed_hours]}
 
@@ -1244,6 +1275,22 @@ class BatteryCoordinator:
                 current_hour_ts = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
                 grid_charge_cheap = is_negative_price or current_hour_ts in cheap_block_hours
 
+            feed_in_price = self._get_feed_in_price()
+            sell_reserve_soc = max(float(self._config.get("sell_reserve_soc", 30.0)), min_soc + 10.0)
+            sell_enabled = feed_in_price > 0
+
+            if contract_type == CONTRACT_FIXED:
+                sell_timeslot_active = current_hour_cls == "expensive"
+            else:
+                sell_hours_available = self._estimate_sell_hours_available(
+                    soc, cap_wh_effective, inv_max_per_phase, max_discharge_w, sell_reserve_soc)
+                expensive_block_hours = self._find_most_expensive_block_hours(
+                    self.data.get("_price_forecast", []), sell_hours_available)
+                sell_timeslot_active = current_hour_ts in expensive_block_hours
+
+            sell_soc_ok = (soc > sell_reserve_soc) or (self._sell_active and soc > sell_reserve_soc - 1.5)
+            sell_active = sell_enabled and sell_timeslot_active and sell_soc_ok
+
             discharge_floor = min_soc + 2.0
 
             # Hysteresis bij het laadplafond: zodra de batterij de ceiling ooit
@@ -1276,6 +1323,18 @@ class BatteryCoordinator:
                     p_bat_phases[i] = self._ramp_charge(i, target, dt)
                     continue
 
+                # 2b. Verkopen tijdens duurste blok: ontladen op vol vermogen (niet beperkt
+                #     tot p_phase) -- het huisverbruik wordt hierdoor altijd mee gedekt,
+                #     en het overschot gaat het net op. Alleen onder de verkoopreserve
+                #     stopt dit, die altijd ruim boven min_soc/discharge_floor ligt.
+                if sell_active:
+                    deliver = min(inv_max_per_phase, max_discharge_w / 3)
+                    p_bat_phases[i] = -deliver
+                    self._charge_ramp_w[i] = 0.0
+                    if deliver > POWER_ACTIVE_THRESHOLD_W:
+                        ps_active_this_cycle = True
+                    continue
+
                 # 3. Huisverbruik dekken -- onvoorwaardelijk ontladen zolang boven
                 #    min_soc, geen kunstmatig wattplafond (alleen de echte
                 #    hardware-limiet van omvormer/batterij). Dit is wat 's nachts
@@ -1291,6 +1350,8 @@ class BatteryCoordinator:
                 # 4. Anders: standby -- reserve beschermd, het net dekt het verbruik.
 
             self.data["peak_shaving_actief"] = ps_active_this_cycle
+            self._sell_active = sell_active
+            self.data["verkoop_actief"] = sell_active
 
             if soc >= SOC_CHARGE_MAX:
                 self._soc_full_hold = True
@@ -1435,7 +1496,8 @@ class BatteryCoordinator:
             else "Standby"
         )
 
-        self._update_actie_uitleg(p_total_raw, p_net_phases, price, soc, min_soc)
+        self._update_actie_uitleg(p_total_raw, p_net_phases, price, soc, min_soc,
+                                   self._sell_active, feed_in_price)
 
         if (now - self._last_save).total_seconds() >= SAVE_INTERVAL_S:
             self._last_save = now
@@ -1448,7 +1510,7 @@ class BatteryCoordinator:
                 pass
 
     def _update_actie_uitleg(self, p_total_raw, p_net_phases, price,
-                              soc, min_soc):
+                              soc, min_soc, sell_active_this_cycle=False, feed_in_price=0.0):
         p_net_total = sum(p_net_phases)
         p_bat = p_total_raw
 
@@ -1487,14 +1549,22 @@ class BatteryCoordinator:
                 reden  = f"Prijs nu €{price:.4f}/kWh (laag tarief). Opslaan voor hogere prijsperiode."
 
         else:
-            # Door uitsluiting: dit is altijd de eigenverbruik-regel (regel 3) --
-            # ontladen gebeurt alleen nog om huisverbruik te dekken.
+            # Door uitsluiting: dit is de eigenverbruik- of verkoop-regel
+            # (regel 3 of 2b) -- ontladen gebeurt om huisverbruik te dekken,
+            # of tijdens het duurste blok ook om te verkopen aan het net.
             kw = abs(p_bat) / 1000
             huis_kw = max(0.0, p_net_total) / 1000
-            bespaard = huis_kw * price
-            uitleg = f"🏠 Eigenverbruik — {huis_kw:.1f} kW huis gedekt vanuit batterij"
-            reden  = (f"Batterij levert {kw:.1f} kW aan het huis (SoC {soc:.0f}%, reserve {min_soc:.0f}%). "
-                      f"Netimport vermeden, besparing ~€{bespaard:.4f}/uur bij €{price:.4f}/kWh.")
+            if sell_active_this_cycle:
+                export_kw = max(0.0, kw - huis_kw)
+                opbrengst = export_kw * feed_in_price
+                uitleg = f"💶 Verkopen {kw:.1f} kW — duurste blok, batterij exporteert naar het net"
+                reden  = (f"Huisverbruik gedekt + {export_kw:.1f} kW export. "
+                          f"Opbrengst ~€{opbrengst:.4f}/uur bij €{feed_in_price:.4f}/kWh terugleverprijs.")
+            else:
+                bespaard = huis_kw * price
+                uitleg = f"🏠 Eigenverbruik — {huis_kw:.1f} kW huis gedekt vanuit batterij"
+                reden  = (f"Batterij levert {kw:.1f} kW aan het huis (SoC {soc:.0f}%, reserve {min_soc:.0f}%). "
+                          f"Netimport vermeden, besparing ~€{bespaard:.4f}/uur bij €{price:.4f}/kWh.")
 
         self.data["actie_uitleg"] = uitleg
         self.data["actie_reden"]  = reden

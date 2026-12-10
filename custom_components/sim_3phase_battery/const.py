@@ -34,6 +34,7 @@ PRICE_PERCENTILE_CHEAP = 30
 PRICE_PERCENTILE_EXPENSIVE = 70
 PRICE_NEGATIVE_THRESHOLD = 0.0
 CHEAP_BLOCK_MAX_HOURS = 6
+SELL_BLOCK_MAX_HOURS = 4
 
 # Spread-arbitrage: verschil tussen duurste en goedkoopste uur van de dag.
 # Onder de drempel is arbitrage de cyclus-slijtage niet waard -> vasthouden.

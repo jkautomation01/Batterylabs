@@ -70,6 +70,9 @@ def _schema_hardware(defaults: dict) -> vol.Schema:
         vol.Required("min_soc", default=float(defaults.get("min_soc", 10.0))): selector.NumberSelector(
             selector.NumberSelectorConfig(min=5, max=50, step=1, unit_of_measurement="%", mode=selector.NumberSelectorMode.SLIDER)
         ),
+        vol.Required("sell_reserve_soc", default=float(defaults.get("sell_reserve_soc", 30.0))): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=15, max=70, step=1, unit_of_measurement="%", mode=selector.NumberSelectorMode.SLIDER)
+        ),
         vol.Optional("system_cost_euro", default=float(defaults.get("system_cost_euro", 0.0))): selector.NumberSelector(
             selector.NumberSelectorConfig(min=0, max=100000, step=500, unit_of_measurement="€", mode=selector.NumberSelectorMode.BOX)
         ),
@@ -121,6 +124,7 @@ def _process_collected(data: dict) -> dict:
     processed = data.copy()
     processed["battery_modules"] = int(float(data.get("battery_modules", 1)))
     processed["min_soc"] = float(data.get("min_soc", 10.0))
+    processed["sell_reserve_soc"] = float(data.get("sell_reserve_soc", 30.0))
     processed["system_cost_euro"] = float(data.get("system_cost_euro", 0.0))
     processed["fixed_price_eur"] = float(data.get("fixed_price_eur", 0.25))
     processed["feed_in_tariff_eur"] = float(data.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
