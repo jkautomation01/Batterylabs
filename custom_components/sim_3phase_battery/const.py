@@ -42,6 +42,13 @@ FUSE_SAFETY_PCT_DEFAULT = 90.0
 GRID_VOLTAGE_V = 230.0
 SELL_BLOCK_MAX_HOURS = 4
 
+# Batterijverwarming: houdt celtemperatuur boven de laadgrens in de winter.
+# Zit op een eigen huiscircuit (zoals een echt verwarmingselement), telt dus
+# als extra huisverbruik -- niet als ontlading van de batterij zelf.
+BATTERY_HEATER_POWER_W = 100.0
+BATTERY_HEATER_SETPOINT_C = 5.0
+BATTERY_HEATER_HYSTERESIS_C = 2.0
+
 # Spread-arbitrage: verschil tussen duurste en goedkoopste uur van de dag.
 # Onder de drempel is arbitrage de cyclus-slijtage niet waard -> vasthouden.
 # Boven de drempel schaalt de laad/ontlaaddiepte mee tot de max-spread,

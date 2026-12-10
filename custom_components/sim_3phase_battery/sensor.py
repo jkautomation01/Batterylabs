@@ -28,6 +28,7 @@ from .const import (
     FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_TARIFF_DEFAULT_EUR,
     DC_VOLTAGE_MIN, POWER_ACTIVE_THRESHOLD_W, SOLAR_SURPLUS_PHASE_THRESHOLD_W, INV_THERMAL_RESISTANCE,
     CHARGE_RAMP_W_PER_S, CHEAP_BLOCK_MAX_HOURS, SELL_BLOCK_MAX_HOURS,
+    BATTERY_HEATER_POWER_W, BATTERY_HEATER_SETPOINT_C, BATTERY_HEATER_HYSTERESIS_C,
     FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT, GRID_VOLTAGE_V,
     SOH_WARNING_THRESHOLD, TEMP_BAT_WARNING_HIGH, TEMP_BAT_CAUTION_LOW,
     MODE_AUTO, MODE_FORCE, ALL_MODES,
@@ -103,6 +104,9 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         BatterySensor(coordinator, "PV Verwacht Vandaag", "pv_forecast_today_kwh", UnitOfEnergy.KILO_WATT_HOUR, None, enabled=False),
         BatterySensor(coordinator, "Restcapaciteit", "restcapaciteit_kwh", UnitOfEnergy.KILO_WATT_HOUR, None, enabled=False),
         BatterySensor(coordinator, "Huisreserve SoC", "_house_reserve_soc", PERCENTAGE, None, enabled=False),
+        BatteryTextSensor(coordinator, "Batterijverwarming Actief", "batterij_verwarming_actief", "mdi:radiator", enabled=False),
+        BatterySensor(coordinator, "Batterijverwarming Vermogen", "batterij_verwarming_vermogen_w", UnitOfPower.WATT, SensorDeviceClass.POWER, enabled=False),
+        BatterySensor(coordinator, "Batterijverwarming Energie", "batterij_verwarming_energie_kwh", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, enabled=False),
         BatteryTextSensor(coordinator, "Verkoop Actief", "verkoop_actief", "mdi:cash-multiple", enabled=False),
         # Per-fase en DC-bus waarden (energy-topology-card), sinds 5.1.0
         BatterySensor(coordinator, "Netto P1 L1 (Sim)", "sim_p1", UnitOfPower.WATT, SensorDeviceClass.POWER),
@@ -424,6 +428,9 @@ class BatteryCoordinator:
             "peak_shaving_threshold_w": 2200.0,
             "peak_shaving_min_soc": 15.0,
             "peak_shaving_actief": False,
+            "batterij_verwarming_actief": False,
+            "batterij_verwarming_vermogen_w": 0.0,
+            "batterij_verwarming_energie_kwh": 0.0,
             "verkoop_actief": False,
             "laad_verkoop_vensters": "Geen vensters gepland",
             "_house_reserve_soc": 0.0,
@@ -509,6 +516,7 @@ class BatteryCoordinator:
             "soc", "soh", "savings", "energy_in", "energy_out",
             "t_bat", "roi_perc", "cycles", "mode", "install_date",
             "peak_shaving_threshold_w", "peak_shaving_min_soc",
+            "batterij_verwarming_energie_kwh",
         )}
         snapshot["score_engine"] = self._score_engine.to_dict()
 
@@ -1276,6 +1284,22 @@ class BatteryCoordinator:
         t_out = self._safe_state(self._config.get("temp_sensor", ""), fallback=20.0)
 
         t_bat = self.data["t_bat"]
+
+        # Batterijverwarming: zit op een eigen huiscircuit (zoals een echt
+        # verwarmingselement) en telt dus als extra huisverbruik op L1 --
+        # niet als ontlading van de batterij. Hysteresis voorkomt snel
+        # aan/uit schakelen rond het instelpunt.
+        if t_bat < BATTERY_HEATER_SETPOINT_C:
+            self.data["batterij_verwarming_actief"] = True
+        elif t_bat > BATTERY_HEATER_SETPOINT_C + BATTERY_HEATER_HYSTERESIS_C:
+            self.data["batterij_verwarming_actief"] = False
+        heater_power_w = BATTERY_HEATER_POWER_W if self.data["batterij_verwarming_actief"] else 0.0
+        if heater_power_w > 0:
+            p_net_phases[0] += heater_power_w
+            p_net_real += heater_power_w
+            self.data["p_net_real"] = p_net_real
+        self.data["batterij_verwarming_vermogen_w"] = heater_power_w
+        self.data["batterij_verwarming_energie_kwh"] += heater_power_w * dt / 3_600_000.0
         temp_factor = self._bat_profile.capacity_factor_at_temp(t_bat)
         cap_wh_effective = self._cap_wh * temp_factor
         max_charge_w = self._bat_profile.max_charge_power_w(self._modules, t_bat)
@@ -1456,7 +1480,7 @@ class BatteryCoordinator:
 
         bat_rte    = self._bat_profile.rte
         p_loss_bat = (1.0 - bat_rte) * abs(p_total_raw)
-        t_bat_ss   = t_out + 0.008 * p_loss_bat
+        t_bat_ss   = t_out + 0.008 * (p_loss_bat + heater_power_w)
         if self._t_bat_internal == 20.0 and self.data["t_bat"] != 20.0:
             self._t_bat_internal = self.data["t_bat"]
         self._t_bat_internal += (dt / 800.0) * (t_bat_ss - self._t_bat_internal)
@@ -1870,7 +1894,7 @@ class BatterySensor(SensorEntity):
         self._data_key = data_key
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
-        is_counter = data_key in ("energy_in", "energy_out")
+        is_counter = data_key in ("energy_in", "energy_out", "batterij_verwarming_energie_kwh")
         is_total = data_key in ("savings", "plan_savings_24h", "savings_per_year", "roi_perc")
         if is_counter:
             self._attr_state_class = SensorStateClass.TOTAL_INCREASING
