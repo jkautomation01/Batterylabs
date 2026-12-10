@@ -97,6 +97,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         BatteryTextSensor(coordinator, "Plan Actie Huidig Uur", "plan_action", "mdi:lightning-bolt", enabled=False),
         BatterySensor(coordinator, "Plan SoC Doel", "plan_soc_target", PERCENTAGE, None, enabled=False),
         BatteryTextSensor(coordinator, "Volgende Actie", "plan_next_action", "mdi:lightning-bolt-outline", enabled=False),
+        BatteryTextSensor(coordinator, "Laad- en Verkoopvensters", "laad_verkoop_vensters", "mdi:clock-outline"),
         BatterySensor(coordinator, "Verwachte Besparing 24h", "plan_savings_24h", CURRENCY_EURO, SensorDeviceClass.MONETARY, enabled=False),
         BatterySensor(coordinator, "PV Verwacht Vandaag", "pv_forecast_today_kwh", UnitOfEnergy.KILO_WATT_HOUR, None, enabled=False),
         BatterySensor(coordinator, "Restcapaciteit", "restcapaciteit_kwh", UnitOfEnergy.KILO_WATT_HOUR, None, enabled=False),
@@ -423,6 +424,7 @@ class BatteryCoordinator:
             "peak_shaving_min_soc": 15.0,
             "peak_shaving_actief": False,
             "verkoop_actief": False,
+            "laad_verkoop_vensters": "Geen vensters gepland",
             "_house_reserve_soc": 0.0,
             "_arbitrage_depth_pct": 0.0,
             "cycle_budget_per_day": 1.5,
@@ -816,6 +818,42 @@ class BatteryCoordinator:
             if best_sum is None or total > best_sum:
                 best_sum, best_start = total, start
         return {e["hour"] for e in entries[best_start:best_start + needed_hours]}
+
+    def _format_windows(self, charge_hours: set, sell_hours: set) -> str:
+        """Tesla-smart-charging-stijl samenvatting van de geplande laad- en
+        verkoopvensters: per dag gegroepeerd, aaneengesloten uren samengevoegd."""
+        if not charge_hours and not sell_hours:
+            return "Geen vensters gepland"
+
+        entries = sorted(
+            [(ts, "charge") for ts in charge_hours] + [(ts, "sell") for ts in sell_hours],
+            key=lambda x: x[0]
+        )
+
+        ranges = []
+        for ts, kind in entries:
+            local = ts.astimezone()
+            if ranges and ranges[-1][2] == kind and local - ranges[-1][1] == timedelta(hours=1):
+                ranges[-1] = (ranges[-1][0], local, kind)
+            else:
+                ranges.append((local, local, kind))
+
+        today = datetime.now().astimezone().date()
+        tomorrow = today + timedelta(days=1)
+        by_day: dict = {}
+        for start, end, kind in ranges:
+            icon = "⚡" if kind == "charge" else "💶"
+            txt = (f"{icon} {start.strftime('%H:%M')}" if start == end
+                   else f"{icon} {start.strftime('%H:%M')}-{end.strftime('%H:%M')}")
+            by_day.setdefault(start.date(), []).append((start, txt))
+
+        parts = []
+        for day in sorted(by_day.keys()):
+            label = "Vandaag" if day == today else "Morgen" if day == tomorrow else day.strftime("%d %b")
+            items = [txt for _, txt in sorted(by_day[day], key=lambda x: x[0])]
+            parts.append(f"{label}: " + ", ".join(items))
+
+        return " | ".join(parts)
 
     def _get_pv_hourly_forecast(self) -> list:
         if not self._config.get("pv_present", False):
@@ -1269,6 +1307,7 @@ class BatteryCoordinator:
                 cls_map_local = {ts.astimezone().hour: cls for ts, cls in cls_map.items()}
                 current_hour_cls = cls_map_local.get(now_local.hour, "normal")
                 grid_charge_cheap = is_negative_price or current_hour_cls in ("negative", "cheap")
+                cheap_block_hours = {ts for ts, cls in cls_map.items() if cls in ("negative", "cheap")}
             else:
                 needed_hours = self._estimate_charge_hours_needed(soc, cap_wh_effective, inv_max_per_phase, max_charge_w)
                 cheap_block_hours = self._find_cheapest_block_hours(self.data.get("_price_forecast", []), needed_hours)
@@ -1281,6 +1320,7 @@ class BatteryCoordinator:
 
             if contract_type == CONTRACT_FIXED:
                 sell_timeslot_active = current_hour_cls == "expensive"
+                expensive_block_hours = {ts for ts, cls in cls_map.items() if cls == "expensive"}
             else:
                 sell_hours_available = self._estimate_sell_hours_available(
                     soc, cap_wh_effective, inv_max_per_phase, max_discharge_w, sell_reserve_soc)
@@ -1291,6 +1331,7 @@ class BatteryCoordinator:
             sell_soc_ok = (soc > sell_reserve_soc) or (self._sell_active and soc > sell_reserve_soc - 1.5)
             sell_active = sell_enabled and sell_timeslot_active and sell_soc_ok
 
+            self.data["laad_verkoop_vensters"] = self._format_windows(cheap_block_hours, expensive_block_hours)
             discharge_floor = min_soc + 2.0
 
             # Hysteresis bij het laadplafond: zodra de batterij de ceiling ooit
