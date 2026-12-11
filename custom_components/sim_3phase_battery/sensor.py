@@ -2001,8 +2001,6 @@ class BatterySensor(SensorEntity):
         self._attr_device_class = device_class
         is_counter = data_key in (
             "energy_in", "energy_out", "batterij_verwarming_energie_kwh",
-            "savings_self_consumption_eur", "savings_export_eur",
-            "cost_grid_charge_eur", "cost_heater_eur",
             "energy_charged_solar_kwh", "energy_charged_grid_kwh",
             "energy_discharged_self_kwh", "energy_discharged_sold_kwh",
         )
