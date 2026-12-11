@@ -108,6 +108,16 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         BatterySensor(coordinator, "Batterijverwarming Vermogen", "batterij_verwarming_vermogen_w", UnitOfPower.WATT, SensorDeviceClass.POWER, enabled=False),
         BatterySensor(coordinator, "Batterijverwarming Energie", "batterij_verwarming_energie_kwh", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, enabled=False),
         BatteryTextSensor(coordinator, "Verkoop Actief", "verkoop_actief", "mdi:cash-multiple", enabled=False),
+        BatterySensor(coordinator, "Besparing Vandaag", "savings_today_eur", CURRENCY_EURO, SensorDeviceClass.MONETARY),
+        BatterySensor(coordinator, "Besparing Deze Maand", "savings_month_eur", CURRENCY_EURO, SensorDeviceClass.MONETARY),
+        BatterySensor(coordinator, "Besparing Zelfverbruik", "savings_self_consumption_eur", CURRENCY_EURO, SensorDeviceClass.MONETARY, enabled=False),
+        BatterySensor(coordinator, "Opbrengst Verkoop/Export", "savings_export_eur", CURRENCY_EURO, SensorDeviceClass.MONETARY, enabled=False),
+        BatterySensor(coordinator, "Kosten Netladen", "cost_grid_charge_eur", CURRENCY_EURO, SensorDeviceClass.MONETARY, enabled=False),
+        BatterySensor(coordinator, "Kosten Batterijverwarming", "cost_heater_eur", CURRENCY_EURO, SensorDeviceClass.MONETARY, enabled=False),
+        BatterySensor(coordinator, "Energie Geladen Zon", "energy_charged_solar_kwh", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, enabled=False),
+        BatterySensor(coordinator, "Energie Geladen Net", "energy_charged_grid_kwh", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, enabled=False),
+        BatterySensor(coordinator, "Energie Ontladen Zelfverbruik", "energy_discharged_self_kwh", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, enabled=False),
+        BatterySensor(coordinator, "Energie Ontladen Verkocht", "energy_discharged_sold_kwh", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, enabled=False),
         # Per-fase en DC-bus waarden (energy-topology-card), sinds 5.1.0
         BatterySensor(coordinator, "Netto P1 L1 (Sim)", "sim_p1", UnitOfPower.WATT, SensorDeviceClass.POWER),
         BatterySensor(coordinator, "Netto P1 L2 (Sim)", "sim_p2", UnitOfPower.WATT, SensorDeviceClass.POWER),
@@ -431,6 +441,18 @@ class BatteryCoordinator:
             "batterij_verwarming_actief": False,
             "batterij_verwarming_vermogen_w": 0.0,
             "batterij_verwarming_energie_kwh": 0.0,
+            "savings_self_consumption_eur": 0.0,
+            "savings_export_eur": 0.0,
+            "cost_grid_charge_eur": 0.0,
+            "cost_heater_eur": 0.0,
+            "energy_charged_solar_kwh": 0.0,
+            "energy_charged_grid_kwh": 0.0,
+            "energy_discharged_self_kwh": 0.0,
+            "energy_discharged_sold_kwh": 0.0,
+            "savings_today_eur": 0.0,
+            "savings_month_eur": 0.0,
+            "_savings_rollup_day": "",
+            "_savings_rollup_month": "",
             "verkoop_actief": False,
             "laad_verkoop_vensters": "Geen vensters gepland",
             "_house_reserve_soc": 0.0,
@@ -504,6 +526,13 @@ class BatteryCoordinator:
 
         loaded = await self.hass.async_add_executor_job(_read)
         if loaded:
+            # Migratie: "savings" kwam uit een oudere, eenzijdige formule (nooit
+            # netladen-kosten aftrekken, export tegen de verkeerde prijs). Die
+            # historische waarde is niet vergelijkbaar met de nieuwe nettoformule
+            # (zie handle_p1_update) en wordt daarom eenmalig teruggezet zodra een
+            # bestand van vóór deze wijziging wordt geladen.
+            if "cost_grid_charge_eur" not in loaded:
+                loaded["savings"] = 0.0
             self.data.update({k: v for k, v in loaded.items() if k in self.data})
             if "score_engine" in loaded:
                 self._score_engine.from_dict(loaded["score_engine"])
@@ -517,6 +546,12 @@ class BatteryCoordinator:
             "t_bat", "roi_perc", "cycles", "mode", "install_date",
             "peak_shaving_threshold_w", "peak_shaving_min_soc",
             "batterij_verwarming_energie_kwh",
+            "savings_self_consumption_eur", "savings_export_eur",
+            "cost_grid_charge_eur", "cost_heater_eur",
+            "energy_charged_solar_kwh", "energy_charged_grid_kwh",
+            "energy_discharged_self_kwh", "energy_discharged_sold_kwh",
+            "savings_today_eur", "savings_month_eur",
+            "_savings_rollup_day", "_savings_rollup_month",
         )}
         snapshot["score_engine"] = self._score_engine.to_dict()
 
@@ -1281,6 +1316,9 @@ class BatteryCoordinator:
         if price > 10.0:
             price = price / ZONNEPLAN_PRICE_DIVISOR
         self.data["_price_now"] = price
+        fixed_price = float(self._config.get("fixed_price_eur", 0.25))
+        grid_price_now = price if zonneplan_id else fixed_price
+        feed_in_price_now = self._get_feed_in_price()
         t_out = self._safe_state(self._config.get("temp_sensor", ""), fallback=20.0)
 
         t_bat = self.data["t_bat"]
@@ -1300,6 +1338,11 @@ class BatteryCoordinator:
             self.data["p_net_real"] = p_net_real
         self.data["batterij_verwarming_vermogen_w"] = heater_power_w
         self.data["batterij_verwarming_energie_kwh"] += heater_power_w * dt / 3_600_000.0
+        if heater_power_w > 0:
+            heater_cost_delta = (heater_power_w / 1000) * (dt / 3600) * grid_price_now
+            self.data["cost_heater_eur"] += heater_cost_delta
+            self.data["savings_today_eur"] -= heater_cost_delta
+            self.data["savings_month_eur"] -= heater_cost_delta
         temp_factor = self._bat_profile.capacity_factor_at_temp(t_bat)
         cap_wh_effective = self._cap_wh * temp_factor
         max_charge_w = self._bat_profile.max_charge_power_w(self._modules, t_bat)
@@ -1546,7 +1589,23 @@ class BatteryCoordinator:
             self.data["time_to_full"] = "N.v.t."
 
         if p_total_raw > 0:
-            self.data["energy_in"] += (p_eff / 1000) * (dt / 3600)
+            energy_in_delta = (p_eff / 1000) * (dt / 3600)
+            self.data["energy_in"] += energy_in_delta
+            # Welk deel van dit laadvermogen kwam uit PV-overschot vs. het net --
+            # zelfde onderscheid dat solar_to_bat hierboven al per fase/totaal
+            # maakt, hier gebruikt om de kosten/kWh-cijfers kloppend te splitsen.
+            solar_fraction = (
+                min(self.data["solar_to_bat"], p_total_raw) / p_total_raw
+                if p_total_raw > 0 else 0.0
+            )
+            grid_fraction = 1.0 - solar_fraction
+            self.data["energy_charged_solar_kwh"] += energy_in_delta * solar_fraction
+            self.data["energy_charged_grid_kwh"] += energy_in_delta * grid_fraction
+            if grid_fraction > 0:
+                grid_cost_delta = energy_in_delta * grid_fraction * grid_price_now
+                self.data["cost_grid_charge_eur"] += grid_cost_delta
+                self.data["savings_today_eur"] -= grid_cost_delta
+                self.data["savings_month_eur"] -= grid_cost_delta
         elif p_total_raw < -POWER_ACTIVE_THRESHOLD_W:
             energy_out_delta = (abs(p_eff) / 1000) * (dt / 3600)
             self.data["energy_out"] += energy_out_delta
@@ -1558,6 +1617,25 @@ class BatteryCoordinator:
                 soh_loss = self._bat_profile.degradation_per_cycle(dod_this_step)
                 self.data["soh"] = max(0.0, self.data["soh"] - soh_loss * 100)
                 self.data["_soh_loss_today"] = self.data.get("_soh_loss_today", 0.0) + soh_loss * 100
+
+            # Verkoop (duurste blok, zie Regel 2b) levert de terugleverprijs op;
+            # ontladen voor eigenverbruik bespaart de huidige inkoopprijs die
+            # anders bij het net was ingekocht.
+            sell_fraction = 1.0 if self.data.get("verkoop_actief", False) else 0.0
+            self_fraction = 1.0 - sell_fraction
+            self.data["energy_discharged_sold_kwh"] += energy_out_delta * sell_fraction
+            self.data["energy_discharged_self_kwh"] += energy_out_delta * self_fraction
+            export_delta = energy_out_delta * sell_fraction * feed_in_price_now
+            self_delta = energy_out_delta * self_fraction * grid_price_now
+            self.data["savings_export_eur"] += export_delta
+            self.data["savings_self_consumption_eur"] += self_delta
+            self.data["savings_today_eur"] += export_delta + self_delta
+            self.data["savings_month_eur"] += export_delta + self_delta
+
+        self.data["savings"] = (
+            self.data["savings_self_consumption_eur"] + self.data["savings_export_eur"]
+            - self.data["cost_grid_charge_eur"] - self.data["cost_heater_eur"]
+        )
 
         if self.data["energy_in"] > 0.01:
             raw_rte = (self.data["energy_out"] / self.data["energy_in"]) * 100
@@ -1659,6 +1737,15 @@ class BatteryCoordinator:
         now_local = now.astimezone()
         dt_slow = min(120.0, max(30.0, (now - self._last_slow_run).total_seconds()))
         self._last_slow_run = now
+
+        today_str = now_local.date().isoformat()
+        month_str = now_local.strftime("%Y-%m")
+        if self.data.get("_savings_rollup_day") != today_str:
+            self.data["_savings_rollup_day"] = today_str
+            self.data["savings_today_eur"] = 0.0
+        if self.data.get("_savings_rollup_month") != month_str:
+            self.data["_savings_rollup_month"] = month_str
+            self.data["savings_month_eur"] = 0.0
 
         t_out = self._safe_state(self._config.get("temp_sensor", ""), fallback=20.0)
         p_net_phases = []
@@ -1789,22 +1876,9 @@ class BatteryCoordinator:
                 )
                 self.data["plan_action"] = f"Plan bouwen... [{layer}]"
 
-        zonneplan_id = self._config.get("zonneplan_sensor", "")
-        price = self._safe_state(zonneplan_id, fallback=0.0)
-        if price > 10.0:
-            price = price / ZONNEPLAN_PRICE_DIVISOR
-        fixed_price = float(self._config.get("fixed_price_eur", 0.25))
-        effective_price = price if price > 0.01 else fixed_price
-
-        if effective_price > 0:
-            p_total_raw = self.data["p_total"]
-            eff_slow = self._inv_profile.efficiency_at_load(abs(p_total_raw)) if p_total_raw != 0 else 1.0
-            p_ac_discharge = abs(p_total_raw) * eff_slow if p_total_raw < 0 else 0.0
-            if p_total_raw < -POWER_ACTIVE_THRESHOLD_W:
-                self.data["savings"] += (p_ac_discharge / 1000) * (dt_slow / 3600) * effective_price
-            if self.data["solar_to_grid"] > POWER_ACTIVE_THRESHOLD_W:
-                self.data["savings"] += (self.data["solar_to_grid"] / 1000) * (dt_slow / 3600) * effective_price
-
+        # "savings" zelf wordt nu elke snelle cyclus netto herberekend in
+        # handle_p1_update (zelfverbruik + verkoop - netladen-kosten -
+        # verwarmingskosten) -- hier alleen nog de afgeleide ROI/jaarschatting.
         system_cost = self._config.get("system_cost_euro", 15000.0)
         self.data["roi_perc"] = (
             (self.data["savings"] / system_cost) * 100 if system_cost > 0 else 0.0
@@ -1894,8 +1968,17 @@ class BatterySensor(SensorEntity):
         self._data_key = data_key
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
-        is_counter = data_key in ("energy_in", "energy_out", "batterij_verwarming_energie_kwh")
-        is_total = data_key in ("savings", "plan_savings_24h", "savings_per_year", "roi_perc")
+        is_counter = data_key in (
+            "energy_in", "energy_out", "batterij_verwarming_energie_kwh",
+            "savings_self_consumption_eur", "savings_export_eur",
+            "cost_grid_charge_eur", "cost_heater_eur",
+            "energy_charged_solar_kwh", "energy_charged_grid_kwh",
+            "energy_discharged_self_kwh", "energy_discharged_sold_kwh",
+        )
+        is_total = data_key in (
+            "savings", "plan_savings_24h", "savings_per_year", "roi_perc",
+            "savings_today_eur", "savings_month_eur",
+        )
         if is_counter:
             self._attr_state_class = SensorStateClass.TOTAL_INCREASING
         elif is_total or device_class == SensorDeviceClass.MONETARY:
