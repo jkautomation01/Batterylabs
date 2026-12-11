@@ -25,7 +25,8 @@ from .const import (
     PRICE_NEGATIVE_THRESHOLD, OPTIMIZER_SOC_BUFFER_PCT, OPTIMIZER_PLAN_HORIZON_H,
     OPTIMIZER_SOLAR_SURPLUS_THRESHOLD_W, SOLAR_GAUSS_PEAK_HOUR, SOLAR_GAUSS_SIGMA,
     PRICE_SPREAD_MIN_EUR, PRICE_SPREAD_MAX_EUR, PRICE_SPREAD_MAX_DEPTH_PCT,
-    FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_TARIFF_DEFAULT_EUR,
+    FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_MODE_ZONNEBONUS, FEED_IN_TARIFF_DEFAULT_EUR,
+    ZONNEBONUS_SURCHARGE_EUR, ZONNEBONUS_PCT, MARKET_PRICE_MARKUP_DEFAULT_EUR, VAT_PCT_DEFAULT,
     DC_VOLTAGE_MIN, POWER_ACTIVE_THRESHOLD_W, SOLAR_SURPLUS_PHASE_THRESHOLD_W, INV_THERMAL_RESISTANCE,
     CHARGE_RAMP_W_PER_S, CHEAP_BLOCK_MAX_HOURS, SELL_BLOCK_MAX_HOURS,
     BATTERY_HEATER_POWER_W, BATTERY_HEATER_SETPOINT_C, BATTERY_HEATER_HYSTERESIS_C,
@@ -683,13 +684,43 @@ class BatteryCoordinator:
         return state_obj.attributes.get(attribute, fallback)
 
     def _get_feed_in_price(self) -> float:
-        """Terugleveringstarief: vast getal of via een gekoppelde sensor."""
+        """Terugleveringstarief: vast getal, via een gekoppelde sensor, of de
+        Zonneplan Zonnebonus-formule."""
         mode = self._config.get("feed_in_mode", FEED_IN_MODE_FIXED)
+        if mode == FEED_IN_MODE_ZONNEBONUS:
+            return self._estimate_zonnebonus_price()
         if mode == FEED_IN_MODE_SENSOR:
             sensor_id = self._config.get("feed_in_tariff_sensor", "")
             if sensor_id:
                 return self._safe_state(sensor_id, fallback=float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR)))
         return float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
+
+    def _estimate_zonnebonus_price(self) -> float:
+        """Zonneplan Zonnebonus: 10% opslag op (kale marktprijs + €0,02/kWh
+        inkoopvergoeding), alleen tussen zonsopkomst en zonsondergang en
+        alleen als dat positief is -- anders (of buiten daglicht) alleen de
+        kale marktprijs + inkoopvergoeding, met een bodem van €0 (geen
+        terugleverkosten). De kale marktprijs is niet los beschikbaar in de
+        Zonneplan/ANWB-sensoren -- die geven alleen de all-in koopprijs --
+        en wordt dus afgeleid door btw, energiebelasting en inkoopkosten
+        (afname) eraf te halen."""
+        zonneplan_id = self._config.get("zonneplan_sensor", "")
+        all_in_price = self._safe_state(zonneplan_id, fallback=0.0)
+        if all_in_price > 10.0:
+            all_in_price = all_in_price / ZONNEPLAN_PRICE_DIVISOR
+        vat_pct = float(self._config.get("vat_pct", VAT_PCT_DEFAULT))
+        markup = float(self._config.get("market_price_markup_eur", MARKET_PRICE_MARKUP_DEFAULT_EUR))
+        market_price = (all_in_price / (1 + vat_pct / 100)) - markup
+
+        base = market_price + ZONNEBONUS_SURCHARGE_EUR
+        if base <= 0:
+            return 0.0
+
+        sun_state = self.hass.states.get("sun.sun")
+        daylight = sun_state is not None and sun_state.state == "above_horizon"
+        if daylight:
+            return base * (1 + ZONNEBONUS_PCT / 100)
+        return base
 
     def _update_profile_progress(self):
         total_slots = 7 * 24

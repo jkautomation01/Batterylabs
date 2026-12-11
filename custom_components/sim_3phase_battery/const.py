@@ -61,7 +61,18 @@ PRICE_SPREAD_MAX_DEPTH_PCT = 25.0    # Max SoC-verandering per uur bij volledige
 # Nodig zodra saldering wegvalt en export minder oplevert dan afname kost.
 FEED_IN_MODE_FIXED = "fixed"
 FEED_IN_MODE_SENSOR = "sensor"
+FEED_IN_MODE_ZONNEBONUS = "zonnebonus"
 FEED_IN_TARIFF_DEFAULT_EUR = 0.00
+
+# Zonneplan Zonnebonus: 10% opslag op (kale marktprijs + inkoopvergoeding),
+# alleen tussen zonsopkomst en zonsondergang en alleen als dat positief is.
+# De kale marktprijs is niet los beschikbaar in de Zonneplan/ANWB-sensoren --
+# die geven alleen de all-in koopprijs -- en wordt dus afgeleid door btw,
+# energiebelasting en inkoopkosten (afname) eraf te halen.
+ZONNEBONUS_SURCHARGE_EUR = 0.02
+ZONNEBONUS_PCT = 10.0
+MARKET_PRICE_MARKUP_DEFAULT_EUR = 0.17
+VAT_PCT_DEFAULT = 21.0
 
 # ---------------------------------------------------------------------------
 # Optimizer

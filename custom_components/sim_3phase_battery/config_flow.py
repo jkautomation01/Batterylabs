@@ -21,7 +21,11 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 
-from .const import DOMAIN, FEED_IN_TARIFF_DEFAULT_EUR, FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT
+from .const import (
+    DOMAIN, FEED_IN_TARIFF_DEFAULT_EUR, FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT,
+    FEED_IN_MODE_FIXED, FEED_IN_MODE_ZONNEBONUS,
+    MARKET_PRICE_MARKUP_DEFAULT_EUR, VAT_PCT_DEFAULT,
+)
 from .hardware_profiles import PYLONTECH_PROFILES, VICTRON_PROFILES
 
 
@@ -94,8 +98,20 @@ def _schema_energie(defaults: dict) -> vol.Schema:
         vol.Required("fixed_price_eur", default=float(defaults.get("fixed_price_eur", 0.25))): selector.NumberSelector(
             selector.NumberSelectorConfig(min=0.0, max=2.0, step=0.001, unit_of_measurement="€/kWh", mode=selector.NumberSelectorMode.BOX)
         ),
+        vol.Required("feed_in_mode", default=defaults.get("feed_in_mode", FEED_IN_MODE_FIXED)): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[FEED_IN_MODE_FIXED, FEED_IN_MODE_ZONNEBONUS],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        ),
         vol.Required("feed_in_tariff_eur", default=float(defaults.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))): selector.NumberSelector(
             selector.NumberSelectorConfig(min=0.0, max=1.0, step=0.001, unit_of_measurement="€/kWh", mode=selector.NumberSelectorMode.BOX)
+        ),
+        vol.Required("market_price_markup_eur", default=float(defaults.get("market_price_markup_eur", MARKET_PRICE_MARKUP_DEFAULT_EUR))): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=0.0, max=0.5, step=0.001, unit_of_measurement="€/kWh", mode=selector.NumberSelectorMode.BOX)
+        ),
+        vol.Required("vat_pct", default=float(defaults.get("vat_pct", VAT_PCT_DEFAULT))): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=0.0, max=30.0, step=0.5, unit_of_measurement="%", mode=selector.NumberSelectorMode.BOX)
         ),
     })
 
@@ -134,6 +150,9 @@ def _process_collected(data: dict) -> dict:
     processed["system_cost_euro"] = float(data.get("system_cost_euro", 0.0))
     processed["fixed_price_eur"] = float(data.get("fixed_price_eur", 0.25))
     processed["feed_in_tariff_eur"] = float(data.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
+    processed["feed_in_mode"] = data.get("feed_in_mode", FEED_IN_MODE_FIXED)
+    processed["market_price_markup_eur"] = float(data.get("market_price_markup_eur", MARKET_PRICE_MARKUP_DEFAULT_EUR))
+    processed["vat_pct"] = float(data.get("vat_pct", VAT_PCT_DEFAULT))
     processed["fuse_ampere"] = float(data.get("fuse_ampere", FUSE_AMPERE_DEFAULT))
     processed["fuse_safety_pct"] = float(data.get("fuse_safety_pct", FUSE_SAFETY_PCT_DEFAULT))
 
