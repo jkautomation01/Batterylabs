@@ -23,7 +23,7 @@ from homeassistant.helpers import selector
 
 from .const import (
     DOMAIN, FEED_IN_TARIFF_DEFAULT_EUR, FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT,
-    FEED_IN_MODE_FIXED, FEED_IN_MODE_ZONNEBONUS,
+    FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_MODE_ZONNEBONUS,
     MARKET_PRICE_MARKUP_DEFAULT_EUR, VAT_PCT_DEFAULT,
 )
 from .hardware_profiles import PYLONTECH_PROFILES, VICTRON_PROFILES
@@ -100,13 +100,15 @@ def _schema_energie(defaults: dict) -> vol.Schema:
         ),
         vol.Required("feed_in_mode", default=defaults.get("feed_in_mode", FEED_IN_MODE_FIXED)): selector.SelectSelector(
             selector.SelectSelectorConfig(
-                options=[FEED_IN_MODE_FIXED, FEED_IN_MODE_ZONNEBONUS],
+                options=[FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_MODE_ZONNEBONUS],
                 mode=selector.SelectSelectorMode.DROPDOWN,
             )
         ),
         vol.Required("feed_in_tariff_eur", default=float(defaults.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))): selector.NumberSelector(
             selector.NumberSelectorConfig(min=0.0, max=1.0, step=0.001, unit_of_measurement="€/kWh", mode=selector.NumberSelectorMode.BOX)
         ),
+        vol.Optional("feed_in_tariff_sensor", default=defaults.get("feed_in_tariff_sensor") or None): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")),
         vol.Required("market_price_markup_eur", default=float(defaults.get("market_price_markup_eur", MARKET_PRICE_MARKUP_DEFAULT_EUR))): selector.NumberSelector(
             selector.NumberSelectorConfig(min=0.0, max=0.5, step=0.001, unit_of_measurement="€/kWh", mode=selector.NumberSelectorMode.BOX)
         ),
@@ -158,6 +160,7 @@ def _process_collected(data: dict) -> dict:
 
     processed.setdefault("temp_sensor", "")
     processed.setdefault("zonneplan_sensor", "")
+    processed.setdefault("feed_in_tariff_sensor", "")
 
     solar_sensor = processed.get("solar_forecast_sensor") or ""
     processed["solar_forecast_sensor"] = solar_sensor
