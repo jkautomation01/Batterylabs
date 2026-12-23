@@ -695,6 +695,15 @@ class BatteryCoordinator:
                 return self._safe_state(sensor_id, fallback=float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR)))
         return float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
 
+    def _get_sell_gate_price(self) -> float:
+        """Of verkopen uberhaupt aan mag staat los van de Zonnebonus-schatting
+        (die een onzekere 10%-opslag meerekent) -- gebruikt de live
+        terugleversensor als die is ingesteld, anders het vaste tarief."""
+        sensor_id = self._config.get("feed_in_tariff_sensor", "")
+        if sensor_id:
+            return self._safe_state(sensor_id, fallback=float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR)))
+        return float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
+
     def _estimate_zonnebonus_price(self) -> float:
         """Zonneplan Zonnebonus: 10% opslag op (kale marktprijs + €0,02/kWh
         inkoopvergoeding), alleen tussen zonsopkomst en zonsondergang en
@@ -1421,7 +1430,7 @@ class BatteryCoordinator:
 
             feed_in_price = self._get_feed_in_price()
             sell_reserve_soc = max(float(self._config.get("sell_reserve_soc", 30.0)), min_soc + 10.0)
-            sell_enabled = feed_in_price > 0
+            sell_enabled = self._get_sell_gate_price() > 0
 
             if contract_type == CONTRACT_FIXED:
                 sell_timeslot_active = current_hour_cls == "expensive"
