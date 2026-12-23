@@ -1237,7 +1237,11 @@ class BatteryCoordinator:
         bat_cost_per_module = {"US2000C": 800.0, "US3000C": 1100.0, "US5000": 1600.0}
         battery_replacement_eur = bat_cost_per_module.get(self._bat_profile.model, 1200.0) * self._modules
         wear_coeff_eur = self._bat_profile.degradation_per_cycle(1.0) * battery_replacement_eur
-        feed_in_price = self._get_feed_in_price()
+        # Vast tarief i.p.v. _get_feed_in_price(): die geeft een momentopname
+        # (sensor/Zonnebonus), terwijl dit getal hier voor de hele vooruitblik-
+        # horizon geldt -- een vaste prijs is eerlijker dan een los moment
+        # over uren uitsmeren.
+        feed_in_price = float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
         self._dp_building = True
         t_start = time.monotonic()
         try:
