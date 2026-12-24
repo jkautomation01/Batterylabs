@@ -866,11 +866,18 @@ class BatteryCoordinator:
             return set()
         now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         entries = sorted((e for e in forecast if e["hour"] >= now_utc), key=lambda e: e["hour"])
-        n = len(entries)
-        if n == 0:
+        if not entries:
             return set()
         entries_per_hour = max(1, round(1.0 / _detect_step_hours(entries)))
-        needed_entries = min(needed_hours * entries_per_hour, n)
+        needed_entries = min(needed_hours * entries_per_hour, len(entries))
+        # Blijf binnen vandaag zolang dat kan -- anders kaapt morgen's forecast,
+        # zodra die rond de middag binnenkomt, een al aangekondigd blok vandaag
+        # weg voordat het ooit heeft kunnen draaien.
+        today_local = datetime.now().astimezone().date()
+        today_entries = [e for e in entries if e["hour"].astimezone().date() == today_local]
+        if len(today_entries) >= needed_entries:
+            entries = today_entries
+        n = len(entries)
         best_sum, best_start = None, 0
         for start in range(0, n - needed_entries + 1):
             total = sum(e["price_eur"] for e in entries[start:start + needed_entries])
@@ -895,11 +902,18 @@ class BatteryCoordinator:
             return set()
         now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         entries = sorted((e for e in forecast if e["hour"] >= now_utc), key=lambda e: e["hour"])
-        n = len(entries)
-        if n == 0:
+        if not entries:
             return set()
         entries_per_hour = max(1, round(1.0 / _detect_step_hours(entries)))
-        needed_entries = min(needed_hours * entries_per_hour, n)
+        needed_entries = min(needed_hours * entries_per_hour, len(entries))
+        # Blijf binnen vandaag zolang dat kan -- anders kaapt morgen's forecast,
+        # zodra die rond de middag binnenkomt, een al aangekondigd blok vandaag
+        # weg voordat het ooit heeft kunnen draaien.
+        today_local = datetime.now().astimezone().date()
+        today_entries = [e for e in entries if e["hour"].astimezone().date() == today_local]
+        if len(today_entries) >= needed_entries:
+            entries = today_entries
+        n = len(entries)
         best_sum, best_start = None, 0
         for start in range(0, n - needed_entries + 1):
             total = sum(e["price_eur"] for e in entries[start:start + needed_entries])
