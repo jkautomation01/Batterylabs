@@ -859,6 +859,26 @@ class BatteryCoordinator:
             return math.ceil(raw_hours)
         return prev
 
+    def _estimate_house_load_kwh_until(self, until_utc: datetime) -> float:
+        """Verwachte huislast (kWh) vanaf nu tot `until_utc`, uit het geleerde
+        7x24-verbruiksprofiel -- alleen voor de ontlaadreserve hieronder, dus
+        bewust zonder de PV-/leercorrecties die de DP-planner wel toepast."""
+        hours_ahead = (until_utc - datetime.now(timezone.utc)).total_seconds() / 3600.0
+        if hours_ahead <= 0:
+            return 0.0
+        all_vals = [v for row in self._profile for v in row if v > 0]
+        conservative_kwh = (sum(all_vals) / len(all_vals)) if all_vals else 0.4
+        now_local = datetime.now().astimezone()
+        full_hours = int(hours_ahead)
+        frac = hours_ahead - full_hours
+        total_kwh = 0.0
+        for i in range(full_hours + 1):
+            dt = now_local + timedelta(hours=i)
+            val = self._profile[dt.weekday()][dt.hour]
+            kwh = val if val > 0 else conservative_kwh
+            total_kwh += kwh if i < full_hours else kwh * frac
+        return total_kwh
+
     def _estimate_charge_hours_needed(self, soc: float, cap_wh_effective: float,
                                        inv_max_per_phase: float, max_charge_w: float) -> int:
         remaining_pct = max(0.0, 99.9 - soc)
@@ -1492,7 +1512,15 @@ class BatteryCoordinator:
                 _fc_sorted = sorted(self.data.get("_price_forecast", []), key=lambda e: e["hour"])
                 window_step = (_fc_sorted[1]["hour"] - _fc_sorted[0]["hour"]) if len(_fc_sorted) >= 2 else timedelta(hours=1)
             self.data["laad_verkoop_vensters"] = self._format_windows(cheap_block_hours, expensive_block_hours, window_step)
-            discharge_floor = min_soc + 2.0
+            # Houd genoeg reserve aan om het huis te dekken tot het eerstvolgende
+            # goedkope laadblok -- anders ontlaadt regel 3 gewoon door tot
+            # min_soc, ook al ligt dat blok nog uren verderop.
+            bridge_reserve_soc = 0.0
+            if cheap_block_hours:
+                bridge_kwh = self._estimate_house_load_kwh_until(min(cheap_block_hours))
+                if cap_wh_effective > 0:
+                    bridge_reserve_soc = min(60.0, bridge_kwh * 1000 / cap_wh_effective * 100)
+            discharge_floor = max(min_soc + 2.0, min_soc + bridge_reserve_soc)
 
             # Hysteresis bij het laadplafond: zodra de batterij de ceiling ooit
             # heeft geraakt, moet hij eerst weer ~1% zakken (via regel 3, echt
