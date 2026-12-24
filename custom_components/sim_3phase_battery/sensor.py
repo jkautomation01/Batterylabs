@@ -407,6 +407,8 @@ class BatteryCoordinator:
         self._soc_full_hold: bool = False
         self._charge_ramp_w: list = [0.0, 0.0, 0.0]
         self._sell_active: bool = False
+        self._charge_hours_needed: int | None = None
+        self._sell_hours_available: int | None = None
         self._t_bat_internal: float = 20.0
         self._t_inv_internal: list = [25.0, 25.0, 25.0]
         self._pv_forecast_cache: dict = {}
@@ -848,18 +850,33 @@ class BatteryCoordinator:
             result[dt] = hour_cls.get(local_hour, "normal")
         return result
 
+    def _hysteresis_ceil_hours(self, raw_hours: float, prev: int | None, margin: float = 0.5) -> int:
+        """Rondt naar boven af zoals ceil(), maar met speling rond elke
+        uurgrens -- anders kiept het gekozen laad-/verkoopvenster elke cyclus
+        om zodra de ruwe verhouding vlak bij een heel uur balanceert (bv.
+        tijdens actief laden/ontladen, wanneer de SoC snel verandert)."""
+        if prev is None or raw_hours > prev + margin or raw_hours <= prev - 1 - margin:
+            return math.ceil(raw_hours)
+        return prev
+
     def _estimate_charge_hours_needed(self, soc: float, cap_wh_effective: float,
                                        inv_max_per_phase: float, max_charge_w: float) -> int:
         remaining_pct = max(0.0, 99.9 - soc)
         if remaining_pct <= 0:
+            self._charge_hours_needed = 0
             return 0
         needed_wh = remaining_pct / 100.0 * cap_wh_effective
         fuse_capacity_w = (float(self._config.get("fuse_ampere", FUSE_AMPERE_DEFAULT)) * GRID_VOLTAGE_V * 3
                            * (float(self._config.get("fuse_safety_pct", FUSE_SAFETY_PCT_DEFAULT)) / 100.0))
         charge_rate_w = min(inv_max_per_phase * 3, max_charge_w, fuse_capacity_w) * 0.60
         if charge_rate_w <= 0:
+            self._charge_hours_needed = CHEAP_BLOCK_MAX_HOURS
             return CHEAP_BLOCK_MAX_HOURS
-        return max(1, min(CHEAP_BLOCK_MAX_HOURS, math.ceil(needed_wh / charge_rate_w)))
+        raw_hours = needed_wh / charge_rate_w
+        hours = max(1, min(CHEAP_BLOCK_MAX_HOURS,
+                            self._hysteresis_ceil_hours(raw_hours, self._charge_hours_needed)))
+        self._charge_hours_needed = hours
+        return hours
 
     def _find_cheapest_block_hours(self, forecast: list, needed_hours: int) -> set:
         if not forecast or needed_hours <= 0:
@@ -890,12 +907,18 @@ class BatteryCoordinator:
                                         sell_reserve_soc: float) -> int:
         available_pct = max(0.0, soc - sell_reserve_soc)
         if available_pct <= 0:
+            self._sell_hours_available = 0
             return 0
         available_wh = available_pct / 100.0 * cap_wh_effective
         discharge_rate_w = min(inv_max_per_phase * 3, max_discharge_w)
         if discharge_rate_w <= 0:
+            self._sell_hours_available = 0
             return 0
-        return max(1, min(SELL_BLOCK_MAX_HOURS, math.ceil(available_wh / discharge_rate_w)))
+        raw_hours = available_wh / discharge_rate_w
+        hours = max(1, min(SELL_BLOCK_MAX_HOURS,
+                            self._hysteresis_ceil_hours(raw_hours, self._sell_hours_available)))
+        self._sell_hours_available = hours
+        return hours
 
     def _find_most_expensive_block_hours(self, forecast: list, needed_hours: int) -> set:
         if not forecast or needed_hours <= 0:
