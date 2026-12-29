@@ -26,21 +26,16 @@ PROFILE_DAYS_CAP = 35
 PROFILE_EMA_ALPHA = 0.1
 
 # ---------------------------------------------------------------------------
-# Prijsclassificatie (Zonneplan forecast)
+# Prijzen (Zonneplan forecast)
 # ---------------------------------------------------------------------------
 ZONNEPLAN_PRICE_DIVISOR = 10_000_000  # millionths van euro per kWh
-
-PRICE_PERCENTILE_CHEAP = 30
-PRICE_PERCENTILE_EXPENSIVE = 70
 PRICE_NEGATIVE_THRESHOLD = 0.0
-CHEAP_BLOCK_MAX_HOURS = 6
 
 # Hoofdzekering-bescherming: laadvermogen wordt begrensd zodat huislast +
 # batterijlading per fase nooit boven dit percentage van de zekeringswaarde komt.
 FUSE_AMPERE_DEFAULT = 25.0
 FUSE_SAFETY_PCT_DEFAULT = 90.0
 GRID_VOLTAGE_V = 230.0
-SELL_BLOCK_MAX_HOURS = 4
 
 # Batterijverwarming: houdt celtemperatuur boven de laadgrens in de winter.
 # Zit op een eigen huiscircuit (zoals een echt verwarmingselement), telt dus
@@ -77,10 +72,6 @@ VAT_PCT_DEFAULT = 21.0
 # ---------------------------------------------------------------------------
 # Optimizer
 # ---------------------------------------------------------------------------
-OPTIMIZER_SOC_BUFFER_PCT = 5.0
-OPTIMIZER_PLAN_HORIZON_H = 24
-OPTIMIZER_SOLAR_SURPLUS_THRESHOLD_W = 200.0
-
 SOLAR_GAUSS_PEAK_HOUR = 13.0
 SOLAR_GAUSS_SIGMA = 3.0
 
@@ -92,6 +83,18 @@ POWER_ACTIVE_THRESHOLD_W = 5.0
 SOLAR_SURPLUS_PHASE_THRESHOLD_W = 10.0
 CHARGE_RAMP_W_PER_S = 300.0
 INV_THERMAL_RESISTANCE = 110.0
+
+# Vloer-verhoger bovenop min_soc, gebruikt door de DP-/greedy-planner (niet
+# door live dispatch) -- historisch de "peak_shaving_min_soc"-sleutel, maar
+# die losse peak-shaving-dispatch is vervallen; deze vloer-rol bleef wel
+# nodig en is hernoemd naar dp_reserve_floor_soc.
+DP_RESERVE_FLOOR_SOC_DEFAULT = 15.0
+
+# Boven deze tussenpoos tussen twee P1-updates (bv. na een HA-herstart) wordt
+# de boekhoudkundige dt wel op 5s geclipt (voorkomt een gefantaseerde
+# energie-sprong), maar wordt het gat zichtbaar gelogd/geteld i.p.v. stil
+# genegeerd.
+UPDATE_GAP_WARNING_THRESHOLD_S = 30.0
 
 # ---------------------------------------------------------------------------
 # Degradatie & Health
@@ -114,53 +117,3 @@ PROFILE_STATUS_LEARNING = "Leren"
 PROFILE_STATUS_ACTIVE_LIMITED = "Actief (beperkte data)"
 PROFILE_STATUS_ACTIVE_RELIABLE = "Actief (betrouwbaar)"
 
-# ---------------------------------------------------------------------------
-# Contracttype
-# ---------------------------------------------------------------------------
-CONTRACT_DYNAMIC = "Dynamisch (Zonneplan)"
-CONTRACT_FIXED = "Vast tarief"
-CONTRACT_TYPES = [CONTRACT_DYNAMIC, CONTRACT_FIXED]
-
-# Standaard tijdsblokken voor vast contract — (start_uur, eind_uur, classificatie)
-# Classificaties: "cheap", "normal", "expensive"
-FIXED_CONTRACT_TIME_BLOCKS_DEFAULT = [
-    (0,  7,  "cheap"),      # Nacht: laag netverbruik
-    (7,  9,  "expensive"),  # Ochtendpiek: ontbijt, douche, vertrek
-    (9,  16, "normal"),     # Dag: PV-periode, normaal verbruik
-    (16, 23, "expensive"),  # Avondpiek: koken, entertainment, laden auto
-    (23, 24, "cheap"),      # Late nacht: laag verbruik
-]
-
-# ---------------------------------------------------------------------------
-# Systeemaanbeveling — drempelwaarden
-# ---------------------------------------------------------------------------
-ADVISOR_MIN_DAYS = 14               # Dagen data voor eerste advies
-
-# Stabiliteitsdrempels: minimale score-afwijking voor advieswijziging
-ADVISOR_STABILITY_14D  = 0.30       # < 30 dagen: 30% afwijking nodig
-ADVISOR_STABILITY_30D  = 0.20       # 30–90 dagen: 20% afwijking nodig
-ADVISOR_STABILITY_90D  = 0.15       # 90+ dagen: 15% afwijking nodig
-
-# Omvormer dimensionering
-ADVISOR_INV_OVERLOAD_PCT   = 0.85   # >85% van limiet = ondervermogen
-ADVISOR_INV_UNDERLOAD_PCT  = 0.25   # <25% van limiet = overdimensioneerd
-
-# Capaciteit
-ADVISOR_CAP_EMPTY_PCT      = 0.20   # >20% van dagen leeg vóór 23:00 = te klein
-ADVISOR_CAP_SURPLUS_SOC    = 0.50   # Gemiddelde eind-SoC >50% = overcapaciteit
-
-# Levensduur (DoD-patronen)
-ADVISOR_DOD_HEALTHY_MIN    = 0.40   # DoD < 40% = onderbenutt
-ADVISOR_DOD_HEALTHY_MAX    = 0.70   # DoD > 70% = verhoogde slijtage
-ADVISOR_DOD_HIGH_WEAR      = 0.80   # DoD > 80% = hoge slijtage
-
-# Advies labels
-ADVISOR_LABEL_OPTIMAL      = "Optimaal"
-ADVISOR_LABEL_TOO_SMALL    = "Te klein"
-ADVISOR_LABEL_OVERSIZED    = "Overdimensioneerd"
-ADVISOR_LABEL_UNDERPOWER   = "Ondervermogen"
-ADVISOR_LABEL_HEALTHY      = "Gezond"
-ADVISOR_LABEL_HIGH_WEAR    = "Hoge slijtage"
-ADVISOR_LABEL_UNDERUSED    = "Onderbenutt"
-ADVISOR_LABEL_ALT_AVAILABLE = "Alternatief beschikbaar"
-ADVISOR_LABEL_INSUFFICIENT_DATA = "Onvoldoende data"

@@ -27,6 +27,13 @@ Tijdresolutie: prices_eur mag zowel uur- als kwartierdata bevatten. De
 step_hours-parameter geeft aan hoeveel klokuren 1 stap beslaat (1.0 =
 uurprijzen, 0.25 = kwartierprijzen). house_load_kwh en pv_surplus_kwh moeten
 door de aanroeper al geschaald zijn naar energie per stap.
+
+Eén waarheidsbron voor dispatch: elke DPResult draagt naast de rauwe
+action_kwh/target_soc ook een target_mode (IDLE/CHARGE_GRID/DISCHARGE_SELL/
+SELF_CONSUME) en een soc_floor/soc_ceiling-band. De live regelaar
+(BatteryCoordinator.handle_p1_update) voert dit per stap uit in plaats van
+zelf een los goedkoop/duur-blok te zoeken -- target_mode is dus de enige
+plek waar die classificatie gebeurt.
 """
 from __future__ import annotations
 
@@ -38,6 +45,15 @@ _LOGGER = logging.getLogger(__name__)
 
 INF = float("inf")
 
+# Dode-band in kWh per stap: action_kwh binnen deze marge rond 0 telt als
+# IDLE i.p.v. een piepklein laad/ontlaad-"actie" dat alleen afrondingsruis is.
+ACTION_DEADBAND_KWH = 0.02
+
+MODE_IDLE = "IDLE"
+MODE_CHARGE_GRID = "CHARGE_GRID"
+MODE_DISCHARGE_SELL = "DISCHARGE_SELL"
+MODE_SELF_CONSUME = "SELF_CONSUME"
+
 
 @dataclass
 class DPResult:
@@ -47,6 +63,9 @@ class DPResult:
     action_kwh: float
     target_soc: float
     sustainability_score: float
+    target_mode: str = MODE_IDLE
+    soc_floor: float = 0.0
+    soc_ceiling: float = 0.0
 
 
 def _states(lo: float, hi: float, step: float) -> list:
@@ -153,6 +172,7 @@ def solve(
     for h in range(n_hours):
         si = _snap(soc, min_soc, soc_step, n_soc)
         action_kwh = policy[h][si]
+        soc_before = soc
 
         price = prices_eur[h]
         load_kwh = house_load_kwh[h] if h < len(house_load_kwh) else 0.3 * step_hours
@@ -172,9 +192,25 @@ def solve(
         total_cost += unabsorbed_fwd * max(0.0, price - feed_in_price_eur)
         soc = new_soc
 
+        if action_kwh > ACTION_DEADBAND_KWH:
+            target_mode = MODE_CHARGE_GRID
+        elif action_kwh < -ACTION_DEADBAND_KWH:
+            target_mode = (
+                MODE_DISCHARGE_SELL if abs(action_kwh) > load_kwh + ACTION_DEADBAND_KWH
+                else MODE_SELF_CONSUME
+            )
+        else:
+            target_mode = MODE_IDLE
+
+        soc_margin = soc_step / 2.0
+        soc_floor = max(min_soc, min(soc_before, new_soc) - soc_margin)
+        soc_ceiling = min(max_soc, max(soc_before, new_soc) + soc_margin)
+
         results.append(DPResult(
             hour_offset=h, price_eur=price, action_kwh=action_kwh,
             target_soc=round(soc, 1), sustainability_score=sust,
+            target_mode=target_mode,
+            soc_floor=round(soc_floor, 2), soc_ceiling=round(soc_ceiling, 2),
         ))
 
     elapsed = time.monotonic() - t_start

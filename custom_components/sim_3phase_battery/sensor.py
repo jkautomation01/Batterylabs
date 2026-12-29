@@ -21,34 +21,32 @@ from .const import (
     PROFILE_SLOTS_TOTAL, PROFILE_EMA_ALPHA,
     PROFILE_THRESHOLD_ACTIVE, PROFILE_THRESHOLD_RELIABLE, PROFILE_DAYS_CAP,
     PROFILE_WEEKS_ACTIVE, PROFILE_WEEKS_RELIABLE,
-    ZONNEPLAN_PRICE_DIVISOR, PRICE_PERCENTILE_CHEAP, PRICE_PERCENTILE_EXPENSIVE,
-    PRICE_NEGATIVE_THRESHOLD, OPTIMIZER_SOC_BUFFER_PCT, OPTIMIZER_PLAN_HORIZON_H,
-    OPTIMIZER_SOLAR_SURPLUS_THRESHOLD_W, SOLAR_GAUSS_PEAK_HOUR, SOLAR_GAUSS_SIGMA,
+    ZONNEPLAN_PRICE_DIVISOR,
+    PRICE_NEGATIVE_THRESHOLD,
+    SOLAR_GAUSS_PEAK_HOUR, SOLAR_GAUSS_SIGMA,
     PRICE_SPREAD_MIN_EUR, PRICE_SPREAD_MAX_EUR, PRICE_SPREAD_MAX_DEPTH_PCT,
     FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_MODE_ZONNEBONUS, FEED_IN_TARIFF_DEFAULT_EUR,
     ZONNEBONUS_SURCHARGE_EUR, ZONNEBONUS_PCT, MARKET_PRICE_MARKUP_DEFAULT_EUR, VAT_PCT_DEFAULT,
     DC_VOLTAGE_MIN, POWER_ACTIVE_THRESHOLD_W, SOLAR_SURPLUS_PHASE_THRESHOLD_W, INV_THERMAL_RESISTANCE,
-    CHARGE_RAMP_W_PER_S, CHEAP_BLOCK_MAX_HOURS, SELL_BLOCK_MAX_HOURS,
+    CHARGE_RAMP_W_PER_S, DP_RESERVE_FLOOR_SOC_DEFAULT, UPDATE_GAP_WARNING_THRESHOLD_S,
     BATTERY_HEATER_POWER_W, BATTERY_HEATER_SETPOINT_C, BATTERY_HEATER_HYSTERESIS_C,
     FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT, GRID_VOLTAGE_V,
     SOH_WARNING_THRESHOLD, TEMP_BAT_WARNING_HIGH, TEMP_BAT_CAUTION_LOW,
     MODE_AUTO, MODE_FORCE, ALL_MODES,
     PROFILE_STATUS_LEARNING, PROFILE_STATUS_ACTIVE_LIMITED, PROFILE_STATUS_ACTIVE_RELIABLE,
-    CONTRACT_DYNAMIC, CONTRACT_FIXED, FIXED_CONTRACT_TIME_BLOCKS_DEFAULT,
 )
 from .hardware_profiles import PYLONTECH_PROFILES, VICTRON_PROFILES
 from . import dp_optimizer
-from . import advisor as advisor_module
+from .dp_optimizer import MODE_IDLE, MODE_CHARGE_GRID, MODE_DISCHARGE_SELL, MODE_SELF_CONSUME
 from . import forecast_learning
 
 _LOGGER = logging.getLogger(__name__)
 
 
 # Begrenst het aantal DP-stappen ongeacht de brondata-resolutie of -horizon.
-# 96 stappen = 24u bij kwartierdata (dezelfde horizon als OPTIMIZER_PLAN_HORIZON_H)
-# of 96u bij uurdata -- ruim boven de oorspronkelijke ~34 uur, maar begrensd
-# zodat de rekentijd nooit ongecontroleerd meegroeit met een langere/fijnere
-# forecast-bron.
+# 96 stappen = 24u bij kwartierdata of 96u bij uurdata -- ruim boven de
+# oorspronkelijke ~34 uur, maar begrensd zodat de rekentijd nooit ongecontroleerd
+# meegroeit met een langere/fijnere forecast-bron.
 MAX_DP_PLAN_STEPS = 96
 
 
@@ -136,232 +134,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     async_add_entities(sensors)
 
 
-class ScoreEngine:
-    MIN_DATAPOINTS_SHOW   =   1_440
-    MIN_DATAPOINTS_STABLE =  40_320
-
-    ALPHA_FAST   = 0.15
-    ALPHA_NORMAL = 0.02
-    ALPHA_SHIFT  = 0.08
-
-    ADVICE_CONFIRM_CYCLES =    180
-    SHIFT_ZSCORE          = 1.5
-    SHIFT_MIN_TICKS       =    720
-
-    CATEGORIES = ["capaciteit", "omvormer", "rte", "financieel", "gezondheid", "ev"]
-    WEIGHTS    = {"capaciteit": 0.20, "omvormer": 0.15, "rte": 0.20,
-                  "financieel": 0.25, "gezondheid": 0.10, "ev": 0.10}
-
-    def __init__(self):
-        self.ewa        = {c: 50.0 for c in self.CATEGORIES}
-        self.ewa_m2     = {c: 0.0  for c in self.CATEGORIES}
-        self.datapoints = 0
-
-        self.advice_confirmed = {c: "Onvoldoende data" for c in self.CATEGORIES}
-        self.advice_candidate = {c: None               for c in self.CATEGORIES}
-        self.advice_counter   = {c: 0                  for c in self.CATEGORIES}
-
-        self.shift_counter = {c: 0     for c in self.CATEGORIES}
-        self.shift_active  = {c: False for c in self.CATEGORIES}
-
-        self.total_ewa    = 50.0
-        self.total_ewa_m2 = 0.0
-
-    def to_dict(self):
-        return {
-            "ewa": self.ewa, "ewa_m2": self.ewa_m2, "datapoints": self.datapoints,
-            "advice_confirmed": self.advice_confirmed, "advice_candidate": self.advice_candidate,
-            "advice_counter": self.advice_counter, "shift_counter": self.shift_counter,
-            "shift_active": self.shift_active, "total_ewa": self.total_ewa,
-            "total_ewa_m2": self.total_ewa_m2,
-        }
-
-    def from_dict(self, d):
-        if not d: return
-        for attr in ["ewa", "ewa_m2", "advice_confirmed", "advice_candidate",
-                     "advice_counter", "shift_counter", "shift_active"]:
-            if attr in d:
-                stored = d[attr]
-                target = getattr(self, attr)
-                for c in self.CATEGORIES:
-                    if c in stored:
-                        target[c] = stored[c]
-        for attr in ["datapoints", "total_ewa", "total_ewa_m2"]:
-            if attr in d:
-                setattr(self, attr, d[attr])
-
-    def _raw_scores(self, data, config):
-        scores = {}
-        cap_kwh = config.get("cap_kwh", 10.0)
-        inv_kw  = config.get("inv_kw_per_phase", 3.0)
-
-        soc = data.get("soc", 50.0)
-        scores["capaciteit"] = max(0.0, 100.0 - (abs(soc - 50.0) * 0.8))
-
-        limit_w  = inv_kw * 1000
-        clipping = any(abs(data.get(f"p{i}", 0.0)) >= limit_w * 0.95 for i in range(1, 4))
-        scores["omvormer"] = 60.0 if clipping else 100.0
-
-        rte = data.get("rte", 100.0)
-        scores["rte"] = max(0.0, min(100.0, (rte / 94.0) * 100.0))
-
-        roi = data.get("roi_perc", 0.0)
-        scores["financieel"] = min(100.0, roi)
-
-        soh     = data.get("soh", 100.0)
-        t_bat   = data.get("t_bat", 20.0)
-        t_score = 100.0 if 15 <= t_bat <= 35 else max(0.0, 100.0 - abs(t_bat - 25) * 3)
-        scores["gezondheid"] = (soh * 0.7) + (t_score * 0.3)
-
-        ev_detected = data.get("ev_detected", False)
-        active_min  = data.get("active_min_soc", config.get("min_soc", 10.0))
-        ev_reserve  = config.get("ev_reserve_soc", 30.0)
-        if ev_detected:
-            margin = data.get("soc", 50.0) - active_min
-            scores["ev"] = min(100.0, 60.0 + margin * 2)
-        else:
-            scores["ev"] = 85.0
-
-        return scores
-
-    def _alpha(self, category):
-        if self.shift_active[category]:
-            return self.ALPHA_SHIFT
-        if self.datapoints < self.MIN_DATAPOINTS_SHOW:
-            return self.ALPHA_FAST
-        if self.datapoints < self.MIN_DATAPOINTS_STABLE:
-            t = (self.datapoints - self.MIN_DATAPOINTS_SHOW) / (self.MIN_DATAPOINTS_STABLE - self.MIN_DATAPOINTS_SHOW)
-            return self.ALPHA_FAST + t * (self.ALPHA_NORMAL - self.ALPHA_FAST)
-        return self.ALPHA_NORMAL
-
-    def _update_ewa(self, category, new_val):
-        alpha = self._alpha(category)
-        old   = self.ewa[category]
-        self.ewa[category] = (1 - alpha) * old + alpha * new_val
-        delta = new_val - old
-        self.ewa_m2[category] += alpha * (delta ** 2 - self.ewa_m2[category])
-
-    def _detect_shift(self, category, new_val):
-        variance = self.ewa_m2[category]
-        if variance < 1.0: return
-        z = abs(new_val - self.ewa[category]) / math.sqrt(variance)
-        if z > self.SHIFT_ZSCORE:
-            self.shift_counter[category] += 1
-            if self.shift_counter[category] >= self.SHIFT_MIN_TICKS:
-                self.shift_active[category] = True
-        else:
-            self.shift_counter[category] = max(0, self.shift_counter[category] - 1)
-            if self.shift_counter[category] == 0:
-                self.shift_active[category] = False
-
-    def _advice_text(self, category, score, data, config):
-        cap    = config.get("cap_kwh", 10.0)
-        inv    = config.get("inv_kw_per_phase", 3.0)
-        rte    = data.get("rte", 100.0)
-        soh    = data.get("soh", 100.0)
-        t      = data.get("t_bat", 20.0)
-        roi    = data.get("roi_perc", 0.0)
-        soc    = data.get("soc", 50.0)
-
-        if category == "capaciteit":
-            if score >= 80:
-                return f"Capaciteit {cap:.1f} kWh sluit goed aan bij uw verbruiksprofiel."
-            elif score >= 60:
-                return f"Capaciteit {cap:.1f} kWh is functioneel maar mogelijk niet optimaal — overweeg patroonanalyse na meer data."
-            elif soc > 70:
-                return f"Batterij blijft structureel hoog geladen (gem. ~{soc:.0f}% SoC) — {cap:.1f} kWh is waarschijnlijk groter dan nodig."
-            else:
-                return f"Batterij wordt structureel laag ontladen — {cap:.1f} kWh is mogelijk te klein voor uw verbruik."
-
-        elif category == "omvormer":
-            if score >= 80:
-                return f"Omvormer vermogen {inv:.1f} kW/fase past goed bij uw vermogensprofiel."
-            else:
-                return f"Omvormer limiet {inv:.1f} kW/fase wordt regelmatig bereikt (clipping) — overweeg upgrade naar hogere fasecapaciteit."
-
-        elif category == "rte":
-            if score >= 85:
-                return f"Round-trip rendement {rte:.1f}% is uitstekend voor dit systeemtype."
-            elif score >= 70:
-                return f"Round-trip rendement {rte:.1f}% is acceptabel — controleer DC-verbindingen op weerstand."
-            else:
-                return f"Round-trip rendement {rte:.1f}% ligt onder verwachting — mogelijke oorzaak: hoge temperatuur ({t:.1f}°C) of celonbalans."
-
-        elif category == "financieel":
-            if score >= 75:
-                return f"ROI-trend op koers — {roi:.1f}% terugverdiend. Systeem presteert financieel goed."
-            elif score >= 40:
-                return f"ROI {roi:.1f}% — terugverdientijd loopt. Optimaliseer laadstrategie voor sneller rendement."
-            else:
-                return f"ROI {roi:.1f}% — overweeg dynamisch tariefgestuurde sturing om besparingen te maximaliseren."
-
-        elif category == "gezondheid":
-            if score >= 85:
-                return f"Batterijgezondheid uitstekend: SoH {soh:.0f}%, temperatuur {t:.1f}°C binnen norm."
-            elif score >= 65:
-                if t > 35:
-                    return f"Batterijtemperatuur {t:.1f}°C aan de hoge kant — zorg voor voldoende ventilatie."
-                else:
-                    return f"SoH {soh:.0f}% — lichte degradatie zichtbaar, normaal na langdurig gebruik."
-            else:
-                return f"SoH {soh:.0f}% en/of temperatuur {t:.1f}°C vereisen aandacht — overweeg BMS-inspectie."
-
-        elif category == "ev":
-            reserve = config.get("ev_reserve_soc", 30.0)
-            if score >= 80:
-                return f"EV-integratie goed geconfigureerd — home reserve {reserve:.0f}% beschermt huisverbruik effectief."
-            else:
-                return f"EV-laadpatroon belast thuisbatterij zwaar — overweeg reserve te verhogen boven {reserve:.0f}%."
-
-        return "Geen advies beschikbaar."
-
-    def _update_advice(self, category, score, data, config):
-        new_text = self._advice_text(category, score, data, config)
-        if new_text == self.advice_confirmed[category]:
-            self.advice_candidate[category] = None
-            self.advice_counter[category]   = 0
-            return
-        if new_text == self.advice_candidate[category]:
-            self.advice_counter[category] += 1
-            if self.advice_counter[category] >= self.ADVICE_CONFIRM_CYCLES:
-                self.advice_confirmed[category] = new_text
-                self.advice_candidate[category] = None
-                self.advice_counter[category]   = 0
-        else:
-            self.advice_candidate[category] = new_text
-            self.advice_counter[category]   = 1
-
-    def update(self, data, config):
-        self.datapoints += 1
-        raw = self._raw_scores(data, config)
-        for cat in self.CATEGORIES:
-            self._detect_shift(cat, raw[cat])
-            self._update_ewa(cat, raw[cat])
-            if self.datapoints >= self.MIN_DATAPOINTS_SHOW:
-                self._update_advice(cat, self.ewa[cat], data, config)
-        weighted = sum(self.ewa[c] * self.WEIGHTS[c] for c in self.CATEGORIES)
-        alpha_t  = self.ALPHA_FAST if self.datapoints < self.MIN_DATAPOINTS_SHOW else self.ALPHA_NORMAL
-        self.total_ewa = (1 - alpha_t) * self.total_ewa + alpha_t * weighted
-
-    @property
-    def total_score(self):
-        return round(self.total_ewa, 1)
-
-    @property
-    def score_class(self):
-        if self.datapoints < self.MIN_DATAPOINTS_SHOW:
-            remaining_h = max(0, (self.MIN_DATAPOINTS_SHOW - self.datapoints) * 60) // 3600
-            return f"Lerende fase — nog ~{remaining_h}u data nodig"
-        s = self.total_ewa
-        if s >= 85: return "Optimaal"
-        if s >= 70: return "Goed"
-        if s >= 50: return "Matig — verbeteringen mogelijk"
-        return "Suboptimaal — actie aanbevolen"
-
-    def sub_scores(self):
-        return {c: round(self.ewa[c], 1) for c in self.CATEGORIES}
-
-
 class BatteryCoordinator:
     def __init__(self, hass, config, entry_id):
         self.hass = hass
@@ -406,6 +178,7 @@ class BatteryCoordinator:
         self._ps_active: bool = False
         self._soc_full_hold: bool = False
         self._charge_ramp_w: list = [0.0, 0.0, 0.0]
+        self._discharge_ramp_w: list = [0.0, 0.0, 0.0]
         self._sell_active: bool = False
         self._charge_hours_needed: int | None = None
         self._sell_hours_available: int | None = None
@@ -438,9 +211,13 @@ class BatteryCoordinator:
             "_price_now": 0.0,
             "_price_forecast": [],
             "_pv_hourly": [],
-            "peak_shaving_threshold_w": 2200.0,
-            "peak_shaving_min_soc": 15.0,
+            # Was ooit de losse peak-shaving-vloer; die dispatchtak is vervallen,
+            # maar de vloer-rol voor de DP-/greedy-planner bleef nodig (zie
+            # DP_RESERVE_FLOOR_SOC_DEFAULT in const.py).
+            "dp_reserve_floor_soc": DP_RESERVE_FLOOR_SOC_DEFAULT,
             "peak_shaving_actief": False,
+            "_last_update_gap_s": 0.0,
+            "_update_gaps_count": 0,
             "batterij_verwarming_actief": False,
             "batterij_verwarming_vermogen_w": 0.0,
             "batterij_verwarming_energie_kwh": 0.0,
@@ -460,14 +237,9 @@ class BatteryCoordinator:
             "laad_verkoop_vensters": "Geen vensters gepland",
             "_house_reserve_soc": 0.0,
             "_arbitrage_depth_pct": 0.0,
-            "cycle_budget_per_day": 1.5,
-            "use_dp_optimizer": True,
             "dp_expected_cost_eur": 0.0,
             "day_spread_eur": 0.0,
             "arbitrage_actief": False,
-            "advies_systeem_samenvatting": "Nog geen advies -- onvoldoende data",
-            "advies_financieel_v2": "Onvoldoende data", "advies_omvormer_v2": "Onvoldoende data",
-            "advies_capaciteit_v2": "Onvoldoende data", "advies_levensduur_v2": "Onvoldoende data",
             "actie_uitleg": "Opstarten...",
             "actie_reden": "",
             "restcapaciteit_kwh": 0.0,
@@ -476,19 +248,11 @@ class BatteryCoordinator:
             "forecast_leren_pv_nauwkeurigheid": 0.0, "forecast_leren_verbruik_nauwkeurigheid": 0.0,
             "verbruik_forecast_w": [],
             "install_date": datetime.now().strftime("%Y-%m-%d"),
-            "score_totaal": 50.0, "score_klasse": "Lerende fase",
-            "score_capaciteit": 50.0, "score_omvormer": 50.0, "score_rte": 50.0,
-            "score_financieel": 50.0, "score_gezondheid": 50.0, "score_ev": 50.0,
-            "advies_capaciteit": "Onvoldoende data", "advies_omvormer": "Onvoldoende data",
-            "advies_rte": "Onvoldoende data", "advies_financieel": "Onvoldoende data",
-            "advies_gezondheid": "Onvoldoende data", "advies_ev": "Onvoldoende data",
         }
 
         self._unsub_event = hass.bus.async_listen(
             "sim_battery_mode_changed", self._handle_mode_change
         )
-        self._score_engine = ScoreEngine()
-        self._advisor_state = advisor_module.AdvisorState()
         self._forecast_learning = forecast_learning.ForecastLearningState()
         self._listeners: list = []
 
@@ -537,8 +301,11 @@ class BatteryCoordinator:
             if "cost_grid_charge_eur" not in loaded:
                 loaded["savings"] = 0.0
             self.data.update({k: v for k, v in loaded.items() if k in self.data})
-            if "score_engine" in loaded:
-                self._score_engine.from_dict(loaded["score_engine"])
+            # Migratie: "peak_shaving_min_soc" heette tot deze refactor zo --
+            # de losse peak-shaving-dispatch is vervallen, maar de vloer-rol
+            # bleef nodig onder de nieuwe naam dp_reserve_floor_soc.
+            if "dp_reserve_floor_soc" not in loaded and "peak_shaving_min_soc" in loaded:
+                self.data["dp_reserve_floor_soc"] = loaded["peak_shaving_min_soc"]
 
         if self.data.get("mode") not in ALL_MODES:
             self.data["mode"] = MODE_AUTO
@@ -547,7 +314,7 @@ class BatteryCoordinator:
         snapshot = {k: self.data[k] for k in (
             "soc", "soh", "savings", "energy_in", "energy_out",
             "t_bat", "roi_perc", "cycles", "mode", "install_date",
-            "peak_shaving_threshold_w", "peak_shaving_min_soc",
+            "dp_reserve_floor_soc",
             "batterij_verwarming_energie_kwh",
             "savings_self_consumption_eur", "savings_export_eur",
             "cost_grid_charge_eur", "cost_heater_eur",
@@ -556,7 +323,6 @@ class BatteryCoordinator:
             "savings_today_eur", "savings_month_eur",
             "_savings_rollup_day", "_savings_rollup_month",
         )}
-        snapshot["score_engine"] = self._score_engine.to_dict()
 
         def _write():
             try:
@@ -595,25 +361,6 @@ class BatteryCoordinator:
             if "forecast_learning" in loaded:
                 self._forecast_learning.from_dict(loaded["forecast_learning"])
 
-        self._backfill_advisor_state()
-
-    def _backfill_advisor_state(self):
-        """Initialiseert advisor peak-power uit het bestaande verbruiksprofiel."""
-        if self._advisor_state.peak_power_l1 > 0:
-            return
-        all_vals = [v * 1000 for row in self._profile for v in row if v > 0]
-        if not all_vals:
-            return
-        peak_estimate = max(all_vals) * 1.3
-        self._advisor_state.peak_power_l1 = peak_estimate / 3
-        self._advisor_state.peak_power_l2 = peak_estimate / 3
-        self._advisor_state.peak_power_l3 = peak_estimate / 3
-        self._advisor_state.peak_power_date = datetime.now().strftime("%Y-%m-%d")
-        _LOGGER.info(
-            "BatteryLabs: advisor teruggevuld met historisch profiel "
-            "(geschat piekvermogen %.0fW per fase)", peak_estimate / 3,
-        )
-
     async def _async_save_profile(self):
         profile_days_serializable = [
             [list(day_set) for day_set in week_row]
@@ -639,6 +386,7 @@ class BatteryCoordinator:
         self._profile = [[0.0] * 24 for _ in range(7)]
         self._profile_days = [[set() for _ in range(24)] for _ in range(7)]
         self._set_plan({})
+        self.data["laad_verkoop_vensters"] = "Geen vensters gepland"
         self.data["profile_last_reset"] = datetime.now().strftime("%Y-%m-%d %H:%M")
         self.data["profile_pct"] = 0.0
         self.data["profile_status"] = PROFILE_STATUS_LEARNING
@@ -798,171 +546,22 @@ class BatteryCoordinator:
         result.sort(key=lambda x: x["hour"])
         return result
 
-    def _classify_prices(self, forecast: list) -> dict:
-        contract_type = self._config.get("contract_type", CONTRACT_DYNAMIC)
-
-        if contract_type == CONTRACT_FIXED:
-            return self._classify_prices_fixed()
-
-        if not forecast:
-            _LOGGER.debug("BatteryLabs: geen prijsforecast, tijdsblokken als fallback")
-            return self._classify_prices_fixed()
-
-        prices = [e["price_eur"] for e in forecast]
-        prices_sorted = sorted(prices)
-        n = len(prices_sorted)
-        p_cheap = prices_sorted[max(0, int(n * PRICE_PERCENTILE_CHEAP / 100) - 1)]
-        p_expensive = prices_sorted[min(n - 1, int(n * PRICE_PERCENTILE_EXPENSIVE / 100))]
-
-        result = {}
-        for entry in forecast:
-            h = entry["hour"]
-            if entry["negative"]:
-                cls = "negative"
-            elif entry["price_eur"] <= p_cheap:
-                cls = "cheap"
-            elif entry["price_eur"] >= p_expensive:
-                cls = "expensive"
-            else:
-                cls = "normal"
-            result[h] = cls
-        return result
-
-    def _classify_prices_fixed(self) -> dict:
-        from datetime import timezone as _tz
-
-        raw_blocks = self._config.get("fixed_time_blocks", "")
-        if raw_blocks and isinstance(raw_blocks, list):
-            blocks = raw_blocks
-        else:
-            blocks = FIXED_CONTRACT_TIME_BLOCKS_DEFAULT
-
-        hour_cls = {}
-        for start, end, cls in blocks:
-            for h in range(int(start), int(end)):
-                hour_cls[h % 24] = cls
-
-        now_utc = datetime.now(_tz.utc).replace(minute=0, second=0, microsecond=0)
-        result = {}
-        for offset in range(24):
-            dt = now_utc + timedelta(hours=offset)
-            local_hour = dt.astimezone().hour
-            result[dt] = hour_cls.get(local_hour, "normal")
-        return result
-
-    def _hysteresis_ceil_hours(self, raw_hours: float, prev: int | None, margin: float = 0.5) -> int:
-        """Rondt naar boven af zoals ceil(), maar met speling rond elke
-        uurgrens -- anders kiept het gekozen laad-/verkoopvenster elke cyclus
-        om zodra de ruwe verhouding vlak bij een heel uur balanceert (bv.
-        tijdens actief laden/ontladen, wanneer de SoC snel verandert)."""
-        if prev is None or raw_hours > prev + margin or raw_hours <= prev - 1 - margin:
-            return math.ceil(raw_hours)
-        return prev
-
-    def _estimate_house_load_kwh_until(self, until_utc: datetime) -> float:
-        """Verwachte huislast (kWh) vanaf nu tot `until_utc`, uit het geleerde
-        7x24-verbruiksprofiel -- alleen voor de ontlaadreserve hieronder, dus
-        bewust zonder de PV-/leercorrecties die de DP-planner wel toepast."""
-        hours_ahead = (until_utc - datetime.now(timezone.utc)).total_seconds() / 3600.0
-        if hours_ahead <= 0:
-            return 0.0
-        all_vals = [v for row in self._profile for v in row if v > 0]
-        conservative_kwh = (sum(all_vals) / len(all_vals)) if all_vals else 0.4
-        now_local = datetime.now().astimezone()
-        full_hours = int(hours_ahead)
-        frac = hours_ahead - full_hours
-        total_kwh = 0.0
-        for i in range(full_hours + 1):
-            dt = now_local + timedelta(hours=i)
-            val = self._profile[dt.weekday()][dt.hour]
-            kwh = val if val > 0 else conservative_kwh
-            total_kwh += kwh if i < full_hours else kwh * frac
-        return total_kwh
-
-    def _estimate_charge_hours_needed(self, soc: float, cap_wh_effective: float,
-                                       inv_max_per_phase: float, max_charge_w: float) -> int:
-        remaining_pct = max(0.0, 99.9 - soc)
-        if remaining_pct <= 0:
-            self._charge_hours_needed = 0
-            return 0
-        needed_wh = remaining_pct / 100.0 * cap_wh_effective
-        fuse_capacity_w = (float(self._config.get("fuse_ampere", FUSE_AMPERE_DEFAULT)) * GRID_VOLTAGE_V * 3
-                           * (float(self._config.get("fuse_safety_pct", FUSE_SAFETY_PCT_DEFAULT)) / 100.0))
-        charge_rate_w = min(inv_max_per_phase * 3, max_charge_w, fuse_capacity_w) * 0.60
-        if charge_rate_w <= 0:
-            self._charge_hours_needed = CHEAP_BLOCK_MAX_HOURS
-            return CHEAP_BLOCK_MAX_HOURS
-        raw_hours = needed_wh / charge_rate_w
-        hours = max(1, min(CHEAP_BLOCK_MAX_HOURS,
-                            self._hysteresis_ceil_hours(raw_hours, self._charge_hours_needed)))
-        self._charge_hours_needed = hours
-        return hours
-
-    def _find_cheapest_block_hours(self, forecast: list, needed_hours: int) -> set:
-        if not forecast or needed_hours <= 0:
-            return set()
-        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-        entries = sorted((e for e in forecast if e["hour"] >= now_utc), key=lambda e: e["hour"])
-        if not entries:
-            return set()
-        entries_per_hour = max(1, round(1.0 / _detect_step_hours(entries)))
-        needed_entries = min(needed_hours * entries_per_hour, len(entries))
-        # Blijf binnen vandaag zolang dat kan -- anders kaapt morgen's forecast,
-        # zodra die rond de middag binnenkomt, een al aangekondigd blok vandaag
-        # weg voordat het ooit heeft kunnen draaien.
-        today_local = datetime.now().astimezone().date()
-        today_entries = [e for e in entries if e["hour"].astimezone().date() == today_local]
-        if len(today_entries) >= needed_entries:
-            entries = today_entries
-        n = len(entries)
-        best_sum, best_start = None, 0
-        for start in range(0, n - needed_entries + 1):
-            total = sum(e["price_eur"] for e in entries[start:start + needed_entries])
-            if best_sum is None or total < best_sum:
-                best_sum, best_start = total, start
-        return {e["hour"] for e in entries[best_start:best_start + needed_entries]}
-
-    def _estimate_sell_hours_available(self, soc: float, cap_wh_effective: float,
-                                        inv_max_per_phase: float, max_discharge_w: float,
-                                        sell_reserve_soc: float) -> int:
-        available_pct = max(0.0, soc - sell_reserve_soc)
-        if available_pct <= 0:
-            self._sell_hours_available = 0
-            return 0
-        available_wh = available_pct / 100.0 * cap_wh_effective
-        discharge_rate_w = min(inv_max_per_phase * 3, max_discharge_w)
-        if discharge_rate_w <= 0:
-            self._sell_hours_available = 0
-            return 0
-        raw_hours = available_wh / discharge_rate_w
-        hours = max(1, min(SELL_BLOCK_MAX_HOURS,
-                            self._hysteresis_ceil_hours(raw_hours, self._sell_hours_available)))
-        self._sell_hours_available = hours
-        return hours
-
-    def _find_most_expensive_block_hours(self, forecast: list, needed_hours: int) -> set:
-        if not forecast or needed_hours <= 0:
-            return set()
-        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-        entries = sorted((e for e in forecast if e["hour"] >= now_utc), key=lambda e: e["hour"])
-        if not entries:
-            return set()
-        entries_per_hour = max(1, round(1.0 / _detect_step_hours(entries)))
-        needed_entries = min(needed_hours * entries_per_hour, len(entries))
-        # Blijf binnen vandaag zolang dat kan -- anders kaapt morgen's forecast,
-        # zodra die rond de middag binnenkomt, een al aangekondigd blok vandaag
-        # weg voordat het ooit heeft kunnen draaien.
-        today_local = datetime.now().astimezone().date()
-        today_entries = [e for e in entries if e["hour"].astimezone().date() == today_local]
-        if len(today_entries) >= needed_entries:
-            entries = today_entries
-        n = len(entries)
-        best_sum, best_start = None, 0
-        for start in range(0, n - needed_entries + 1):
-            total = sum(e["price_eur"] for e in entries[start:start + needed_entries])
-            if best_sum is None or total > best_sum:
-                best_sum, best_start = total, start
-        return {e["hour"] for e in entries[best_start:best_start + needed_entries]}
+    def _windows_from_plan(self) -> str:
+        """Leidt laad_verkoop_vensters rechtstreeks af uit het DP-plan (self._plan):
+        groepeert stappen met target_mode CHARGE_GRID/DISCHARGE_SELL. Dit is de
+        enige plek die de vensters bouwt -- geen los blok-zoekalgoritme meer."""
+        if not self._plan_keys_sorted:
+            return "Geen vensters gepland"
+        charge_hours = {
+            ts for ts in self._plan_keys_sorted
+            if self._plan.get(ts, {}).get("target_mode") == MODE_CHARGE_GRID
+        }
+        sell_hours = {
+            ts for ts in self._plan_keys_sorted
+            if self._plan.get(ts, {}).get("target_mode") == MODE_DISCHARGE_SELL
+        }
+        step = timedelta(hours=self._plan_step_hours or 1.0)
+        return self._format_windows(charge_hours, sell_hours, step)
 
     def _format_windows(self, charge_hours: set, sell_hours: set, step: timedelta) -> str:
         """Tesla-smart-charging-stijl samenvatting van de geplande laad- en
@@ -977,13 +576,36 @@ class BatteryCoordinator:
             key=lambda x: x[0]
         )
 
+        # Eerste doorgang: bouw aaneengesloten reeksen, met speling van 1 stap
+        # tussen twee stukken van dezelfde strategie -- voorkomt versnippering
+        # door een losse tussenliggende stap (bv. IDLE rond een SoC-afronding
+        # of een resolutiewissel in de DP-horizon) die anders twee vensters
+        # van dezelfde strategie uit elkaar zou trekken.
         ranges = []
         for ts, kind in entries:
             local = ts.astimezone()
-            if ranges and ranges[-1][2] == kind and local - ranges[-1][1] == step:
+            if ranges and ranges[-1][2] == kind and local - ranges[-1][1] <= step * 2:
                 ranges[-1] = (ranges[-1][0], local, kind)
             else:
                 ranges.append((local, local, kind))
+
+        # Tweede doorgang: een venster van precies 1 stap, geïsoleerd tussen
+        # twee andere/andersoortige vensters, is ruis -- laat het vallen i.p.v.
+        # het als eigen flikkerend venster te tonen.
+        cleaned = []
+        for idx, (start, end, kind) in enumerate(ranges):
+            is_single_step = (end - start) < step
+            prev_kind = ranges[idx - 1][2] if idx > 0 else None
+            next_kind = ranges[idx + 1][2] if idx + 1 < len(ranges) else None
+            isolated = (
+                is_single_step and prev_kind is not None and next_kind is not None
+                and prev_kind != kind and next_kind != kind
+            )
+            if not isolated:
+                cleaned.append((start, end, kind))
+        ranges = cleaned
+        if not ranges:
+            return "Geen vensters gepland"
 
         today = datetime.now().astimezone().date()
         tomorrow = today + timedelta(days=1)
@@ -1068,147 +690,6 @@ class BatteryCoordinator:
         except Exception as exc:
             _LOGGER.debug("BatteryLabs: forecast.solar service-call mislukt (%s), val terug op Gauss-curve", exc)
 
-    def _build_plan(self, now_local: datetime, p_net_phases: list,
-                    price_forecast: list, profile_weight: float = 1.0) -> dict:
-        pv_hourly = self._get_pv_hourly_forecast()
-        self.data["_pv_hourly"] = pv_hourly
-        self.data["pv_forecast_today_kwh"] = round(sum(pv_hourly) / 1000, 2)
-
-        now_utc = now_local.astimezone(timezone.utc)
-        future_forecast = [
-            e for e in price_forecast
-            if e["hour"] >= now_utc.replace(minute=0, second=0, microsecond=0)
-        ]
-        if not future_forecast:
-            future_forecast = price_forecast
-
-        price_map = {}
-        for entry in future_forecast:
-            local_hour = entry["hour"].astimezone().hour
-            if local_hour not in price_map:
-                price_map[local_hour] = entry
-
-        classified = self._classify_prices(future_forecast)
-        classified_local = {}
-        for dt, cls in classified.items():
-            if hasattr(dt, "astimezone"):
-                classified_local[dt.astimezone().hour] = cls
-            else:
-                classified_local[dt] = cls
-
-        cap_wh = self._cap_wh
-        min_soc = self._config.get("min_soc", 10.0)
-        max_soc = 100.0
-        soc_buffer = OPTIMIZER_SOC_BUFFER_PCT
-
-        ps_min_soc = float(self.data.get("peak_shaving_min_soc", 15.0))
-        plan_floor_soc = max(min_soc, ps_min_soc)
-
-        tomorrow_pv_kwh = self._config.get("pv_present", False) and \
-            self.data.get("pv_forecast_today_kwh", 0.0)
-        zon_morgen_voldoende = bool(tomorrow_pv_kwh and float(tomorrow_pv_kwh) > 5.0)
-
-        day_of_week = now_local.weekday()
-        all_profile_vals = [v * 1000 for row in self._profile for v in row if v > 0]
-        conservative_w = (sum(all_profile_vals) / len(all_profile_vals)
-                          if all_profile_vals else 400.0)
-        expected_consumption_w = []
-        for h in range(24):
-            profiel_w = self._profile[day_of_week][h] * 1000
-            if profiel_w < 1.0:
-                profiel_w = conservative_w * 1.2 if 7 <= h < 22 else conservative_w * 0.6
-            mixed_w = profile_weight * profiel_w + (1 - profile_weight) * (
-                conservative_w * 1.2 if 7 <= h < 22 else conservative_w * 0.6
-            )
-            expected_consumption_w.append(mixed_w)
-
-        plan = {}
-        day_prices = [e["price_eur"] for e in future_forecast]
-        day_spread = (max(day_prices) - min(day_prices)) if day_prices else 0.0
-        if day_spread > PRICE_SPREAD_MIN_EUR:
-            spread_scale = min(1.0, (day_spread - PRICE_SPREAD_MIN_EUR) / (PRICE_SPREAD_MAX_EUR - PRICE_SPREAD_MIN_EUR))
-        else:
-            spread_scale = 0.0
-        arbitrage_depth_pct = spread_scale * PRICE_SPREAD_MAX_DEPTH_PCT
-        current_soc = self.data["soc"]
-
-        for h in range(OPTIMIZER_PLAN_HORIZON_H):
-            hour = (now_local.hour + h) % 24
-            price_entry = price_map.get(hour, {})
-            price_eur = price_entry.get("price_eur", self.data["_price_now"])
-            cls = classified_local.get(hour, "normal")
-            sustainability = price_entry.get("sustainability", 0)
-
-            expected_w = expected_consumption_w[hour]
-            pv_w = pv_hourly[hour] if hour < len(pv_hourly) else 0.0
-            net_expected_w = expected_w - pv_w
-
-            if price_eur < PRICE_NEGATIVE_THRESHOLD:
-                target_soc = min(max_soc, current_soc + 25.0)
-                action = "Laden (negatieve prijs)"
-                reason = f"Stroomprijs negatief: €{price_eur:.4f}/kWh — net betaalt voor afname"
-
-            elif cls == "expensive" and current_soc > plan_floor_soc + soc_buffer and arbitrage_depth_pct > 0:
-                target_soc = max(plan_floor_soc + soc_buffer, current_soc - arbitrage_depth_pct)
-                action = "Ontladen (piekprijs)"
-                reason = f"Duurste tariefgroep: €{price_eur:.4f}/kWh, dagspread €{day_spread:.3f} -> diepte {arbitrage_depth_pct:.0f}%"
-
-            elif cls == "expensive" and current_soc > plan_floor_soc + soc_buffer:
-                target_soc = current_soc
-                action = "Vasthouden (spread te klein)"
-                reason = (
-                    f"Duur tarief, maar dagspread €{day_spread:.3f} onder drempel "
-                    f"€{PRICE_SPREAD_MIN_EUR:.2f} -- arbitrage niet rendabel t.o.v. cyclus-slijtage."
-                )
-            elif pv_w > OPTIMIZER_SOLAR_SURPLUS_THRESHOLD_W and net_expected_w < 0:
-                solar_surplus_wh = abs(net_expected_w)
-                soc_gain = (solar_surplus_wh / cap_wh) * 100
-                target_soc = min(max_soc, current_soc + soc_gain)
-                action = "Laden (zon-overschot)"
-                reason = f"PV verwacht {pv_w:.0f}W, overschot {abs(net_expected_w):.0f}W"
-
-            elif cls == "cheap" and not zon_morgen_voldoende:
-                target_soc = min(max_soc, current_soc + 15.0)
-                action = "Laden (dal-tarief, weinig zon morgen)"
-                reason = (
-                    f"Goedkoop tarief, PV morgen {float(tomorrow_pv_kwh or 0):.1f} kWh — "
-                    f"preventief laden voor avondpiek"
-                )
-
-            elif cls == "cheap" and zon_morgen_voldoende:
-                target_soc = current_soc
-                action = "Vasthouden (zon morgen verwacht)"
-                reason = f"Zon morgen {float(tomorrow_pv_kwh):.1f} kWh — PV laadt overdag"
-
-            else:
-                target_soc = current_soc
-                action = "Vasthouden"
-                reason = f"Normaal tarief (€{price_eur:.4f}/kWh) — geen actie"
-
-            target_soc = max(plan_floor_soc, min(max_soc, target_soc))
-
-            plan[hour] = {
-                "target_soc": round(target_soc, 1),
-                "action": action,
-                "reason": reason,
-                "price_eur": round(price_eur, 5),
-                "sustainability": sustainability,
-            }
-
-            current_soc = target_soc
-
-        expensive_hours = [h for h, e in plan.items() if e["action"].startswith("Ontladen")]
-        if expensive_hours:
-            min_expensive_hour = min(expensive_hours)
-            for h, entry in plan.items():
-                if h < min_expensive_hour and entry["action"] in ("Vasthouden", "Vasthouden (zon morgen verwacht)"):
-                    if entry["target_soc"] < max_soc - 10:
-                        plan[h]["target_soc"] = min(max_soc, entry["target_soc"] + 10.0)
-                        plan[h]["action"] = "Laden (voor piekuur)"
-                        plan[h]["reason"] += f" | Duur uur verwacht om {min_expensive_hour}:00"
-
-        return plan
-
     def _estimated_savings_24h(self, plan: dict) -> float:
         total = 0.0
         cap_wh = self._cap_wh
@@ -1246,6 +727,7 @@ class BatteryCoordinator:
         n_hours = len(prices_eur)
         if n_hours == 0:
             self._set_plan({})
+            self.data["laad_verkoop_vensters"] = "Geen vensters gepland"
             return
         step_hours = _detect_step_hours(price_forecast)
         self._plan_step_hours = step_hours
@@ -1283,7 +765,7 @@ class BatteryCoordinator:
             if i == 0:
                 forecast_learning.record_prediction(self._forecast_learning, now_local.strftime("%Y-%m-%d-%H"), pv_w, mixed_w)
 
-        ps_min_soc = float(self.data.get("peak_shaving_min_soc", 15.0))
+        dp_reserve_floor_soc = float(self.data.get("dp_reserve_floor_soc", DP_RESERVE_FLOOR_SOC_DEFAULT))
         min_soc = self._config.get("min_soc", 10.0)
         cap_kwh = self._cap_wh / 1000.0
         bat_rte = self._bat_profile.rte
@@ -1294,11 +776,14 @@ class BatteryCoordinator:
         bat_cost_per_module = {"US2000C": 800.0, "US3000C": 1100.0, "US5000": 1600.0}
         battery_replacement_eur = bat_cost_per_module.get(self._bat_profile.model, 1200.0) * self._modules
         wear_coeff_eur = self._bat_profile.degradation_per_cycle(1.0) * battery_replacement_eur
-        # Vast tarief i.p.v. _get_feed_in_price(): die geeft een momentopname
-        # (sensor/Zonnebonus), terwijl dit getal hier voor de hele vooruitblik-
-        # horizon geldt -- een vaste prijs is eerlijker dan een los moment
-        # over uren uitsmeren.
-        feed_in_price = float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
+        # _get_feed_in_price() i.p.v. een vast getal: voor feed_in_mode "fixed"
+        # geeft die toch al gewoon feed_in_tariff_eur terug (geen verschil),
+        # maar voor "sensor"/"zonnebonus" bestaat er geen terugleverprijs-
+        # forecast (in tegenstelling tot de dynamische koopprijs, die wel een
+        # forecast-attribuut heeft) -- een actuele momentopname is voor die
+        # twee modi de best beschikbare schatting voor de hele DP-horizon.
+        # Bewuste keuze, geen vergeten workaround.
+        feed_in_price = self._get_feed_in_price()
         self._dp_building = True
         t_start = time.monotonic()
         try:
@@ -1312,7 +797,7 @@ class BatteryCoordinator:
                 cap_kwh=cap_kwh,
                 eta=eta,
                 max_power_kw=self._inv_profile.power_cont_25c_w * 3 / 1000.0,
-                min_soc=max(min_soc, ps_min_soc),
+                min_soc=max(min_soc, dp_reserve_floor_soc),
                 max_soc=95.0,
                 wear_coeff_eur=wear_coeff_eur,
                 pv_surplus_kwh=pv_surplus_kwh,
@@ -1326,17 +811,15 @@ class BatteryCoordinator:
                 results, expected_cost = await asyncio.wait_for(asyncio.shield(future), timeout=45.0)
             except asyncio.TimeoutError:
                 _LOGGER.warning(
-                    "BatteryLabs: DP-optimizer duurt langer dan 45s (%d stappen van %.2fu), "
-                    "val terug op greedy plan voor deze cyclus -- vorige berekening loopt op de "
+                    "BatteryLabs: DP-optimizer duurt langer dan 45s (%d stappen van %.2fu) -- "
+                    "houd het vorige plan aan voor deze cyclus; de berekening loopt op de "
                     "achtergrond door en meldt zichzelf klaar",
                     n_hours, step_hours,
                 )
-                self._set_plan(self._build_plan(now_local, [0.0, 0.0, 0.0], price_forecast, profile_weight))
                 return
         except Exception as exc:
             self._dp_building = False
-            _LOGGER.warning("BatteryLabs: DP-optimizer faalde (%s), val terug op greedy plan", exc)
-            self._set_plan(self._build_plan(now_local, [0.0, 0.0, 0.0], price_forecast, profile_weight))
+            _LOGGER.warning("BatteryLabs: DP-optimizer faalde (%s), houd het vorige plan aan", exc)
             return
 
         _LOGGER.info(
@@ -1353,8 +836,11 @@ class BatteryCoordinator:
                 "target_soc": r.target_soc, "action": action,
                 "reason": f"DP-planning: {r.action_kwh:+.1f} kWh bij €{r.price_eur:.4f}/kWh (incl. slijtagekost, stap {step_hours*60:.0f} min)",
                 "price_eur": round(r.price_eur, 5), "sustainability": r.sustainability_score,
+                "target_mode": r.target_mode, "action_kwh": r.action_kwh,
+                "soc_floor": r.soc_floor, "soc_ceiling": r.soc_ceiling,
             }
         self._set_plan(plan)
+        self.data["laad_verkoop_vensters"] = self._windows_from_plan()
 
     def _on_dp_solve_done(self, _future) -> None:
         """Wordt aangeroepen zodra de (mogelijk verlaten) executor-thread echt
@@ -1384,24 +870,95 @@ class BatteryCoordinator:
             return {}
         return self._plan.get(dt_utc.astimezone().hour, {})
 
-    def _ramp_charge(self, i: int, target_w: float, dt: float) -> float:
-        prev = self._charge_ramp_w[i]
+    def _ramp_power(self, i: int, target_w: float, dt: float, ramp_state: list) -> float:
+        prev = ramp_state[i]
         max_step = CHARGE_RAMP_W_PER_S * dt
         if target_w >= prev:
             new = min(target_w, prev + max_step)
         else:
             new = max(target_w, prev - max_step)
-        self._charge_ramp_w[i] = new
+        ramp_state[i] = new
         return new
+
+    def _ramp_charge(self, i: int, target_w: float, dt: float) -> float:
+        return self._ramp_power(i, target_w, dt, self._charge_ramp_w)
+
+    def _ramp_discharge(self, i: int, target_w: float, dt: float) -> float:
+        return self._ramp_power(i, target_w, dt, self._discharge_ramp_w)
+
+    def _dispatch_self_consume(self, p_net_phases: list, p_net_real: float,
+                                inv_max_per_phase: float, max_discharge_w: float) -> list:
+        """Fase-saldering-aware eigenverbruik-ontlading: bepaalt eerst het
+        huis-totaal (p_net_real). Daaronder: niets doen. Daarboven: verdeel de
+        benodigde ontlading alleen over de fasen die zélf importeren
+        (p_phase > 0), naar rato van elke fase's aandeel in de totale import --
+        een fase die al exporteert krijgt nooit ontlading toegewezen, ook al
+        zou het huis-totaal dat toelaten. Elke fase blijft hard begrensd door
+        zijn eigen omvormer-ontlaadlimiet; overschot wordt herverdeeld over de
+        resterende fasen met nog headroom. Retourneert per fase het (positieve)
+        gevraagde ontlaadvermogen -- ramping gebeurt door de aanroeper."""
+        targets = [0.0, 0.0, 0.0]
+        if p_net_real <= POWER_ACTIVE_THRESHOLD_W:
+            return targets
+
+        importing = [i for i in range(3) if p_net_phases[i] > POWER_ACTIVE_THRESHOLD_W]
+        if not importing:
+            return targets
+        total_import = sum(p_net_phases[i] for i in importing)
+        needed_total = min(p_net_real, total_import)
+
+        per_phase_limit = min(inv_max_per_phase, max_discharge_w / 3)
+        headroom = {i: per_phase_limit for i in importing}
+        alloc = {i: 0.0 for i in importing}
+        for i in importing:
+            share = needed_total * (p_net_phases[i] / total_import)
+            take = min(share, headroom[i])
+            alloc[i] = take
+            headroom[i] -= take
+
+        shortfall = needed_total - sum(alloc.values())
+        while shortfall > POWER_ACTIVE_THRESHOLD_W:
+            avail = [i for i in importing if headroom[i] > POWER_ACTIVE_THRESHOLD_W]
+            if not avail:
+                break
+            share_each = shortfall / len(avail)
+            progressed = False
+            for i in avail:
+                take = min(share_each, headroom[i])
+                if take > 0:
+                    alloc[i] += take
+                    headroom[i] -= take
+                    shortfall -= take
+                    progressed = True
+            if not progressed:
+                break
+
+        for i, take in alloc.items():
+            if take > POWER_ACTIVE_THRESHOLD_W:
+                targets[i] = take
+        return targets
 
     async def handle_p1_update(self, event=None):
         now = datetime.now()
         now_local = now.astimezone()
-        dt = (now - self._last_run).total_seconds()
+        raw_dt = (now - self._last_run).total_seconds()
         self._last_run = now
-        if dt <= 0:
+        if raw_dt <= 0:
             return
-        dt = min(dt, 5.0)
+        self.data["_last_update_gap_s"] = round(raw_dt, 1)
+        if raw_dt > UPDATE_GAP_WARNING_THRESHOLD_S:
+            self.data["_update_gaps_count"] += 1
+            _LOGGER.warning(
+                "BatteryLabs: %.0fs tussen P1-updates (bv. door een HA-herstart) -- "
+                "dt blijft voor de dispatch-berekening geclipt op 5s, dit gat is "
+                "dus niet meegerekend in energie/kosten voor die periode.",
+                raw_dt,
+            )
+        # dt blijft geclipt op 5s voor de dispatch-berekening zelf -- anders
+        # fantaseert een gemist interval (HA-herstart, trage sensor) een grote
+        # vermogens-/energiesprong. Het gat zelf is hierboven al zichtbaar
+        # gemaakt i.p.v. stilzwijgend genegeerd.
+        dt = min(raw_dt, 5.0)
 
         p_net_phases = []
         for i in range(1, 4):
@@ -1446,7 +1003,7 @@ class BatteryCoordinator:
             self.data["savings_month_eur"] -= heater_cost_delta
         temp_factor = self._bat_profile.capacity_factor_at_temp(t_bat)
         cap_wh_effective = self._cap_wh * temp_factor
-        max_charge_w = self._bat_profile.max_charge_power_w(self._modules, t_bat)
+        max_charge_w = self._bat_profile.max_charge_power_w(self._modules, t_bat, self.data["soc"])
         max_discharge_w = self._bat_profile.max_discharge_power_w(self._modules, t_bat)
         inv_max_per_phase = self._inv_profile.power_at_temp(
             max(self.data["t_inv1"], self.data["t_inv2"], self.data["t_inv3"])
@@ -1457,77 +1014,37 @@ class BatteryCoordinator:
         min_soc = self._config.get("min_soc", 10.0)
         SOC_CHARGE_MAX = 99.9
         mode = self.data["mode"]
-
-        ps_threshold_w = float(self.data.get("peak_shaving_threshold_w", 2200.0))
-        ps_min_soc     = float(self.data.get("peak_shaving_min_soc", 15.0))
+        ps_active_this_cycle = False
+        sell_active = False
+        target_mode = None
+        current_plan = None
 
         if mode == MODE_FORCE:
             if soc < SOC_CHARGE_MAX:
                 charge_per_phase = min(inv_max_per_phase, max_charge_w / 3)
                 p_bat_phases = [charge_per_phase] * 3
+            self.data["peak_shaving_actief"] = False
+            self._sell_active = False
+            self.data["verkoop_actief"] = False
 
         elif mode == MODE_AUTO:
-            ps_active_this_cycle = False
 
-            # Onafhankelijke prijsclassificatie voor dit uur -- NIET via
-            # plan_action_now/de DP-planner. Dat was precies de koppeling die hier
-            # wordt losgemaakt: de planner blijft intact als 24u-vooruitblik/advies
-            # (plan-card, timeline-card, "Plan Actie Huidig Uur"), maar stuurt de
-            # live dispatch niet meer aan -- dezelfde Victron-ESS-achtige regels
-            # gelden elk cycle, onafhankelijk van wat de planner voor dit uur adviseert.
-            contract_type = self._config.get("contract_type", CONTRACT_DYNAMIC)
-            is_negative_price = price < PRICE_NEGATIVE_THRESHOLD
-            if contract_type == CONTRACT_FIXED:
-                cls_map = self._classify_prices(self.data.get("_price_forecast", []))
-                cls_map_local = {ts.astimezone().hour: cls for ts, cls in cls_map.items()}
-                current_hour_cls = cls_map_local.get(now_local.hour, "normal")
-                grid_charge_cheap = is_negative_price or current_hour_cls in ("negative", "cheap")
-                cheap_block_hours = {ts for ts, cls in cls_map.items() if cls in ("negative", "cheap")}
-            else:
-                needed_hours = self._estimate_charge_hours_needed(soc, cap_wh_effective, inv_max_per_phase, max_charge_w)
-                cheap_block_hours = self._find_cheapest_block_hours(self.data.get("_price_forecast", []), needed_hours)
-                current_hour_ts = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
-                grid_charge_cheap = is_negative_price or current_hour_ts in cheap_block_hours
+            # Eén waarheidsbron: lees het huidige DP-plan-vak en voer het uit.
+            # Geen eigen blok-zoek/classificatie meer -- de DP (dp_optimizer.solve(),
+            # aangeroepen vanuit _build_plan_dp) heeft dat al over de volledige
+            # horizon geoptimaliseerd, inclusief slijtagekost en PV-overschot.
+            now_utc = now.astimezone(timezone.utc)
+            current_plan = self._plan_entry_at(now_utc)
+            target_mode = current_plan.get("target_mode") if current_plan else None
 
-            feed_in_price = self._get_feed_in_price()
-            sell_reserve_soc = max(float(self._config.get("sell_reserve_soc", 30.0)), min_soc + 10.0)
-            sell_enabled = self._get_sell_gate_price() > 0
-
-            if contract_type == CONTRACT_FIXED:
-                sell_timeslot_active = current_hour_cls == "expensive"
-                expensive_block_hours = {ts for ts, cls in cls_map.items() if cls == "expensive"}
-            else:
-                sell_hours_available = self._estimate_sell_hours_available(
-                    soc, cap_wh_effective, inv_max_per_phase, max_discharge_w, sell_reserve_soc)
-                expensive_block_hours = self._find_most_expensive_block_hours(
-                    self.data.get("_price_forecast", []), sell_hours_available)
-                sell_timeslot_active = current_hour_ts in expensive_block_hours
-
-            sell_soc_ok = (soc > sell_reserve_soc) or (self._sell_active and soc > sell_reserve_soc - 1.5)
-            sell_active = sell_enabled and sell_timeslot_active and sell_soc_ok
-
-            if contract_type == CONTRACT_FIXED:
-                window_step = timedelta(hours=1)
-            else:
-                _fc_sorted = sorted(self.data.get("_price_forecast", []), key=lambda e: e["hour"])
-                window_step = (_fc_sorted[1]["hour"] - _fc_sorted[0]["hour"]) if len(_fc_sorted) >= 2 else timedelta(hours=1)
-            self.data["laad_verkoop_vensters"] = self._format_windows(cheap_block_hours, expensive_block_hours, window_step)
-            # Houd genoeg reserve aan om het huis te dekken tot het eerstvolgende
-            # goedkope laadblok -- anders ontlaadt regel 3 gewoon door tot
-            # min_soc, ook al ligt dat blok nog uren verderop.
-            bridge_reserve_soc = 0.0
-            if cheap_block_hours:
-                bridge_kwh = self._estimate_house_load_kwh_until(min(cheap_block_hours))
-                if cap_wh_effective > 0:
-                    bridge_reserve_soc = min(60.0, bridge_kwh * 1000 / cap_wh_effective * 100)
-            discharge_floor = max(min_soc + 2.0, min_soc + bridge_reserve_soc)
-
-            # Hysteresis bij het laadplafond: zodra de batterij de ceiling ooit
-            # heeft geraakt, moet hij eerst weer ~1% zakken (via regel 3, echt
-            # huisverbruik dekken) voordat laden opnieuw mag starten -- anders
-            # vechten regel 2 (laden) en regel 3 (ontladen) elke cycle om en om
-            # zodra de batterij vol genoeg is om de ceiling te raken.
             charge_ceiling = SOC_CHARGE_MAX - (1.0 if self._soc_full_hold else 0.0)
+            # soc_floor uit het DP-plan is de band voor déze stap (zie
+            # dp_optimizer.DPResult) -- de snelle loop gebruikt 'm als vloer
+            # i.p.v. een losse bridge-reserve-berekening: de DP heeft "genoeg
+            # SoC tot het volgende goedkope blok" al verdisconteerd in zijn
+            # per-stap SoC-traject over de volledige horizon.
+            discharge_floor = current_plan.get("soc_floor", min_soc + 2.0) if current_plan else min_soc + 2.0
+            discharge_floor = max(min_soc, discharge_floor)
 
             house_has_solar_surplus = p_net_real < -SOLAR_SURPLUS_PHASE_THRESHOLD_W
 
@@ -1537,54 +1054,70 @@ class BatteryCoordinator:
                 float(self._config.get("fuse_ampere", FUSE_AMPERE_DEFAULT)) * GRID_VOLTAGE_V
                 * (float(self._config.get("fuse_safety_pct", FUSE_SAFETY_PCT_DEFAULT)) / 100.0))
 
+            # DP-geplande vermogen (pack-totaal) voor déze stap, verdeeld over
+            # 3 fasen -- action_kwh is al een gemiddeld vermogen over de
+            # stapduur (dp_optimizer.solve() discretiseert in action_step_kw).
+            plan_power_w_per_phase = 0.0
+            if current_plan and target_mode in (MODE_CHARGE_GRID, MODE_DISCHARGE_SELL):
+                step_h = self._plan_step_hours or 1.0
+                plan_power_w_per_phase = abs(current_plan.get("action_kwh", 0.0)) * 1000.0 / step_h / 3.0
+
+            self_consume_targets = self._dispatch_self_consume(
+                p_net_phases, p_net_real, inv_max_per_phase, max_discharge_w,
+            )
+
             for i in range(3):
                 p_phase = p_net_phases[i]
 
-                # 1. Zon-overschot -- laden heeft hier altijd voorrang, maar alleen als
-                #    het huis als geheel exporteert (anders is een enkele exporterende fase
-                #    bij een onbalans tussen fasen geen echt PV-overschot).
+                # 1. Zon-overschot -- laden heeft hier altijd voorrang, ongeacht
+                #    het DP-plan (opladen op gratis energie is nooit verkeerd),
+                #    maar alleen als het huis als geheel exporteert (anders is
+                #    een enkele exporterende fase bij fase-onbalans geen PV-overschot).
                 if house_has_solar_surplus and p_phase < -SOLAR_SURPLUS_PHASE_THRESHOLD_W and soc < charge_ceiling:
-                    target = min(abs(p_phase), inv_max_per_phase,
-                                 max_charge_w / 3)
+                    target = min(abs(p_phase), inv_max_per_phase, max_charge_w / 3)
                     p_bat_phases[i] = self._ramp_charge(i, target, dt)
+                    self._discharge_ramp_w[i] = 0.0
                     continue
 
-                # 2. Laden vanaf het net als secundaire/fallback-prioriteit:
-                #    negatieve prijs = vol vermogen, gewoon goedkoop uur = 60%
-                #    (Victron-stijl "scheduled charge").
-                if grid_charge_cheap and soc < charge_ceiling:
-                    rate = 1.0 if is_negative_price else 0.60
-                    target = min(inv_max_per_phase * rate, max_charge_w / 3)
+                # 2. DP-plan: laden op het net.
+                if target_mode == MODE_CHARGE_GRID and soc < charge_ceiling:
                     fuse_headroom_w = max(0.0, fuse_capacity_w_per_phase - max(0.0, p_phase))
-                    target = min(target, fuse_headroom_w)
+                    target = min(plan_power_w_per_phase, inv_max_per_phase, max_charge_w / 3, fuse_headroom_w)
                     p_bat_phases[i] = self._ramp_charge(i, target, dt)
+                    self._discharge_ramp_w[i] = 0.0
                     continue
 
-                # 2b. Verkopen tijdens duurste blok: ontladen op vol vermogen (niet beperkt
-                #     tot p_phase) -- het huisverbruik wordt hierdoor altijd mee gedekt,
-                #     en het overschot gaat het net op. Alleen onder de verkoopreserve
-                #     stopt dit, die altijd ruim boven min_soc/discharge_floor ligt.
-                if sell_active:
-                    deliver = min(inv_max_per_phase, max_discharge_w / 3)
-                    p_bat_phases[i] = -deliver
-                    self._charge_ramp_w[i] = 0.0
-                    if deliver > POWER_ACTIVE_THRESHOLD_W:
-                        ps_active_this_cycle = True
-                    continue
-
-                # 3. Huisverbruik dekken -- onvoorwaardelijk ontladen zolang boven
-                #    min_soc, geen kunstmatig wattplafond (alleen de echte
-                #    hardware-limiet van omvormer/batterij). Dit is wat 's nachts
-                #    vanzelf domineert zodra regel 1/2 niet van toepassing zijn.
                 self._charge_ramp_w[i] = 0.0
-                soc_ok = (soc > discharge_floor) or (self._ps_active and soc > discharge_floor - 1.5)
-                if p_phase > POWER_ACTIVE_THRESHOLD_W and soc_ok:
-                    deliver = min(p_phase, inv_max_per_phase, max_discharge_w / 3)
+
+                # 2b. DP-plan: verkopen -- vol beschikbaar ontlaadvermogen, het
+                #     huisverbruik wordt hierdoor altijd mee gedekt en het
+                #     overschot gaat het net op.
+                if target_mode == MODE_DISCHARGE_SELL:
+                    raw_target = min(inv_max_per_phase, max_discharge_w / 3)
+                    deliver = self._ramp_discharge(i, raw_target, dt)
                     p_bat_phases[i] = -deliver
                     if deliver > POWER_ACTIVE_THRESHOLD_W:
                         ps_active_this_cycle = True
+                        sell_active = True
+                    continue
 
-                # 4. Anders: standby -- reserve beschermd, het net dekt het verbruik.
+                # 3. DP-plan: eigenverbruik -- fase-saldering-aware, zie
+                #    _dispatch_self_consume(). Alleen uitvoeren als de DP dit
+                #    voor déze stap plant, of als het plan ontbreekt/verlopen
+                #    is (fallback, geen blok-zoek meer -- simpelweg altijd
+                #    veilig eigenverbruik dekken zolang er geen actueel advies is).
+                if (target_mode == MODE_SELF_CONSUME or not current_plan) and self_consume_targets[i] > 0:
+                    soc_ok = (soc > discharge_floor) or (self._ps_active and soc > discharge_floor - 1.5)
+                    if soc_ok:
+                        deliver = self._ramp_discharge(i, self_consume_targets[i], dt)
+                        p_bat_phases[i] = -deliver
+                        if deliver > POWER_ACTIVE_THRESHOLD_W:
+                            ps_active_this_cycle = True
+                        continue
+
+                # 4. Anders (IDLE, of plan-actie niet van toepassing deze stap):
+                #    standby -- reserve beschermd, het net dekt het verbruik.
+                self._discharge_ramp_w[i] = 0.0
 
             self.data["peak_shaving_actief"] = ps_active_this_cycle
             self._sell_active = sell_active
@@ -1594,22 +1127,6 @@ class BatteryCoordinator:
                 self._soc_full_hold = True
             elif soc < SOC_CHARGE_MAX - 1.0:
                 self._soc_full_hold = False
-
-        else:
-            ps_active_this_cycle = False
-            ps_soc_ok = (soc > ps_min_soc + 2.0) or (self._ps_active and soc > ps_min_soc + 0.5)
-            for i in range(3):
-                p_phase = p_net_phases[i]
-                if p_phase > POWER_ACTIVE_THRESHOLD_W and ps_soc_ok:
-                    ps_deliver = min(p_phase, ps_threshold_w,
-                                     inv_max_per_phase, max_discharge_w / 3)
-                    p_bat_phases[i] = -ps_deliver
-                    if ps_deliver > POWER_ACTIVE_THRESHOLD_W:
-                        ps_active_this_cycle = True
-                elif p_phase < -POWER_ACTIVE_THRESHOLD_W and soc < SOC_CHARGE_MAX:
-                    p_bat_phases[i] = min(abs(p_phase), inv_max_per_phase,
-                                           max_charge_w / 3)
-            self.data["peak_shaving_actief"] = ps_active_this_cycle
         self._ps_active = ps_active_this_cycle
 
         p_total_raw = sum(p_bat_phases)
@@ -1769,7 +1286,7 @@ class BatteryCoordinator:
         )
 
         self._update_actie_uitleg(p_total_raw, p_net_phases, price, soc, min_soc,
-                                   self._sell_active, feed_in_price)
+                                   target_mode, current_plan)
 
         if (now - self._last_save).total_seconds() >= SAVE_INTERVAL_S:
             self._last_save = now
@@ -1782,9 +1299,13 @@ class BatteryCoordinator:
                 pass
 
     def _update_actie_uitleg(self, p_total_raw, p_net_phases, price,
-                              soc, min_soc, sell_active_this_cycle=False, feed_in_price=0.0):
+                              soc, min_soc, target_mode=None, current_plan=None):
+        """Leest -- i.p.v. de dispatch opnieuw te interpreteren -- rechtstreeks
+        het DP-plan (target_mode/reason/price_eur) dat handle_p1_update net
+        heeft uitgevoerd. Eén waarheidsbron, geen losse re-classificatie."""
         p_net_total = sum(p_net_phases)
         p_bat = p_total_raw
+        current_plan = current_plan or {}
 
         uitleg = ""
         reden  = ""
@@ -1798,6 +1319,9 @@ class BatteryCoordinator:
             elif abs(p_net_total) < POWER_ACTIVE_THRESHOLD_W:
                 uitleg  = "⏸ Standby — huis in balans, geen actie nodig"
                 reden   = f"Geen netto import of export. SoC {soc:.0f}%, prijs €{price:.4f}/kWh."
+            elif target_mode == MODE_IDLE:
+                uitleg  = "⏸ Standby — DP-plan houdt SoC vast voor later"
+                reden   = current_plan.get("reason", f"SoC {soc:.0f}%")
             else:
                 uitleg  = "⏸ Standby"
                 reden   = f"SoC {soc:.0f}%"
@@ -1816,20 +1340,23 @@ class BatteryCoordinator:
 
             else:
                 # Door uitsluiting: geen negatieve prijs, geen zon-overschot --
-                # dus moet dit de goedkope-tarief-laadregel zijn (regel 2).
-                uitleg = f"💰 Laden {kw:.1f} kW — goedkoop tarief, laden voor duurder uur"
-                reden  = f"Prijs nu €{price:.4f}/kWh (laag tarief). Opslaan voor hogere prijsperiode."
+                # dus moet dit het DP-plan zijn (CHARGE_GRID).
+                uitleg = f"💰 Laden {kw:.1f} kW — DP-plan: laden voor duurder uur"
+                reden  = current_plan.get(
+                    "reason", f"Prijs nu €{price:.4f}/kWh. Opslaan voor hogere prijsperiode.")
 
         else:
-            # Door uitsluiting: dit is de eigenverbruik- of verkoop-regel
-            # (regel 3 of 2b) -- ontladen gebeurt om huisverbruik te dekken,
-            # of tijdens het duurste blok ook om te verkopen aan het net.
+            # Door uitsluiting: dit is de eigenverbruik- of verkoop-uitvoering
+            # (target_mode SELF_CONSUME of DISCHARGE_SELL) -- ontladen gebeurt
+            # om huisverbruik te dekken, of tijdens het DP-geplande duurste
+            # moment ook om te verkopen aan het net.
             kw = abs(p_bat) / 1000
             huis_kw = max(0.0, p_net_total) / 1000
-            if sell_active_this_cycle:
+            if target_mode == MODE_DISCHARGE_SELL:
+                feed_in_price = self._get_feed_in_price()
                 export_kw = max(0.0, kw - huis_kw)
                 opbrengst = export_kw * feed_in_price
-                uitleg = f"💶 Verkopen {kw:.1f} kW — duurste blok, batterij exporteert naar het net"
+                uitleg = f"💶 Verkopen {kw:.1f} kW — DP-plan: duurste blok, batterij exporteert naar het net"
                 reden  = (f"Huisverbruik gedekt + {export_kw:.1f} kW export. "
                           f"Opbrengst ~€{opbrengst:.4f}/uur bij €{feed_in_price:.4f}/kWh terugleverprijs.")
             else:
@@ -1948,16 +1475,8 @@ class BatteryCoordinator:
 
             now_utc_check = now_local.astimezone(timezone.utc)
             plan_needs_rebuild = not self._plan or not self._plan_entry_at(now_utc_check)
-            if plan_needs_rebuild and self.data.get("use_dp_optimizer", True) and not self._dp_building:
+            if plan_needs_rebuild and not self._dp_building:
                 await self._build_plan_dp(now_local, price_forecast, profile_weight=profile_weight)
-                self._last_plan_hour = now_local.hour
-                self.data["_plan_full"] = self._plan
-                self.data["plan_savings_24h"] = self._estimated_savings_24h(self._plan)
-            if plan_needs_rebuild and not self.data.get("use_dp_optimizer", True):
-                self._set_plan(self._build_plan(
-                    now_local, p_net_phases, price_forecast,
-                    profile_weight=profile_weight,
-                ))
                 self._last_plan_hour = now_local.hour
                 self.data["_plan_full"] = self._plan
                 self.data["plan_savings_24h"] = self._estimated_savings_24h(self._plan)
@@ -1968,12 +1487,11 @@ class BatteryCoordinator:
             self.data["plan_soc_target"] = current_plan.get("target_soc", self.data["soc"])
             self.data["plan_next_action"] = next_plan.get("action", "N.v.t.")
 
-            if base_action in ("Vasthouden", "N.v.t.") and self.data.get("peak_shaving_actief"):
-                self.data["plan_action"] = f"{base_action} (PS actief)"
-            elif "Vasthouden" in base_action and self.data.get("peak_shaving_actief"):
-                # Dekt ook DP-optimizer teksten als "Vasthouden (DP-optimaal)" en
-                # greedy-planner varianten als "Vasthouden (spread te klein)".
-                self.data["plan_action"] = f"{base_action} + Eigenverbruik/PS actief"
+            if self.data.get("peak_shaving_actief") and ("Vasthouden" in base_action or base_action == "N.v.t."):
+                # Plan adviseert vasthouden (of ontbreekt), maar de fallback-
+                # regel ontlaadt toch voor eigenverbruik (plan ontbreekt/verlopen,
+                # of het huis importeert meer dan de DP voor deze stap verwachtte).
+                self.data["plan_action"] = f"{base_action} + Eigenverbruik actief"
             else:
                 self.data["plan_action"] = base_action
 
@@ -2019,42 +1537,6 @@ class BatteryCoordinator:
                 min(100.0, (solar_generated / gross_consumption) * 100), 1
             )
 
-        self._score_engine.update(self.data, self._config)
-        se  = self._score_engine
-        sub = se.sub_scores()
-        self.data["score_totaal"]      = se.total_score
-        self.data["score_klasse"]      = se.score_class
-        self.data["score_capaciteit"]  = sub["capaciteit"]
-        self.data["score_omvormer"]    = sub["omvormer"]
-        self.data["score_rte"]         = sub["rte"]
-        self.data["score_financieel"]  = sub["financieel"]
-        self.data["score_gezondheid"]  = sub["gezondheid"]
-        self.data["score_ev"]          = sub["ev"]
-        self.data["advies_capaciteit"] = se.advice_confirmed["capaciteit"]
-        self.data["advies_omvormer"]   = se.advice_confirmed["omvormer"]
-        self.data["advies_rte"]        = se.advice_confirmed["rte"]
-        self.data["advies_financieel"] = se.advice_confirmed["financieel"]
-        self.data["advies_gezondheid"] = se.advice_confirmed["gezondheid"]
-        self.data["advies_ev"]         = se.advice_confirmed["ev"]
-
-        try:
-            financial, inverter_r, capacity, lifetime, summary = advisor_module.run_advisor(
-                self._config, self.data, self._advisor_state,
-            )
-            self.data["advies_systeem_samenvatting"] = summary
-            self.data["advies_financieel_v2"] = financial.label
-            self.data["advies_financieel_v2_score"] = round(financial.score, 3)
-            self.data["advies_financieel_v2_alt"] = financial.alternative or ""
-            self.data["advies_omvormer_v2"] = inverter_r.label
-            self.data["advies_omvormer_v2_score"] = round(inverter_r.score, 3)
-            self.data["advies_omvormer_v2_alt"] = inverter_r.alternative or ""
-            self.data["advies_capaciteit_v2"] = capacity.label
-            self.data["advies_capaciteit_v2_score"] = round(capacity.score, 3)
-            self.data["advies_levensduur_v2"] = lifetime.label
-            self.data["advies_levensduur_v2_score"] = round(lifetime.score, 3)
-        except Exception as exc:
-            _LOGGER.warning("BatteryLabs: advisor.run_advisor faalde (%s)", exc)
-
         if (now - self._last_profile_save).total_seconds() >= PROFILE_SAVE_INTERVAL_S:
             self._last_profile_save = now
             await self._async_save_profile()
@@ -2064,11 +1546,6 @@ class BatteryCoordinator:
                 cb()
             except Exception:
                 pass
-
-    async def update_logic(self, _=None):
-        await self.handle_p1_update()
-        await self.update_slow()
-
 
 class BatterySensor(SensorEntity):
     def __init__(self, coordinator, name_suffix, data_key, unit, device_class, enabled: bool = True):
@@ -2194,12 +1671,12 @@ class BatteryStatusSensor(SensorEntity):
                 f"Laag 2 ({pw:.0f}% profiel)" if ad >= 7 else
                 "Laag 1 (prijsarbitrage)"
             ),
-            "peak_shaving_actief": c.data.get("peak_shaving_actief", False),
-            "peak_shaving_drempel_w": c.data.get("peak_shaving_threshold_w", 2200.0),
-            "peak_shaving_min_soc_pct": c.data.get("peak_shaving_min_soc", 15.0),
+            "eigenverbruik_ontlading_actief": c.data.get("peak_shaving_actief", False),
+            "dp_reserve_floor_soc_pct": c.data.get("dp_reserve_floor_soc", DP_RESERVE_FLOOR_SOC_DEFAULT),
             "arbitrage_actief": c.data.get("arbitrage_actief", False),
-            "dp_optimizer_actief": c.data.get("use_dp_optimizer", True),
             "dagspread_eur": c.data.get("day_spread_eur", 0.0),
+            "laatste_update_gat_s": c.data.get("_last_update_gap_s", 0.0),
+            "aantal_update_gaten": c.data.get("_update_gaps_count", 0),
         }
 
     @property
@@ -2305,7 +1782,7 @@ def _device_info(coordinator) -> dict:
         "name": "BatteryLabs Systeem",
         "manufacturer": "BatteryLabs",
         "model": "Smart 3-Phase Simulator",
-        "sw_version": "5.1.0",
+        "sw_version": "6.0.0",
     }
 
 
@@ -2361,7 +1838,7 @@ def _build_attributes(coordinator, data_key: str) -> dict:
             "max_vermogen_continu_w": round(inv.power_at_temp(t_inv) * (3 if not phase else 1), 1),
             "derotering_factor": round(inv.power_at_temp(t_inv) / inv.power_cont_25c_w, 3),
             "rendement_huidig": round(inv.efficiency_at_load(abs(p)), 3),
-            "batterij_max_laad_w": round(bat.max_charge_power_w(c._modules, d.get("t_bat", 25.0)), 1),
+            "batterij_max_laad_w": round(bat.max_charge_power_w(c._modules, d.get("t_bat", 25.0), d.get("soc", 50.0)), 1),
             "batterij_max_ontlaad_w": round(bat.max_discharge_power_w(c._modules, d.get("t_bat", 25.0)), 1),
         }
 
@@ -2475,13 +1952,6 @@ def _build_attributes(coordinator, data_key: str) -> dict:
         plan = d.get("_plan_full", {})
         entry = c._plan_entry_at(now_utc)
         reden = entry.get("reason", "")
-        if d.get("peak_shaving_actief") and "Vasthouden" in entry.get("action", ""):
-            reden = (
-                f"{reden} | LET OP: DP-plan adviseert vasthouden, maar eigenverbruik/"
-                f"piekshaving is nu actief en ontlaadt de batterij om huisverbruik te "
-                f"dekken (drempel {d.get('peak_shaving_threshold_w', 2200.0)/1000:.1f} kW/fase). "
-                f"Dit heeft voorrang op het DP-plan."
-            )
         return {
             "reden": reden,
             "prijs_huidig_uur_eur": entry.get("price_eur", d.get("_price_now", 0.0)),
@@ -2501,7 +1971,7 @@ def _build_attributes(coordinator, data_key: str) -> dict:
             "profiel_voortgang_pct": d.get("profile_pct", 0.0),
             "profiel_status": d.get("profile_status"),
             "min_soc_pct": c._config.get("min_soc", 10.0),
-            "soc_buffer_pct": OPTIMIZER_SOC_BUFFER_PCT,
+            "dp_reserve_floor_soc_pct": d.get("dp_reserve_floor_soc", DP_RESERVE_FLOOR_SOC_DEFAULT),
         }
 
     if data_key == "_arbitrage_depth_pct":
@@ -2532,22 +2002,10 @@ def _build_attributes(coordinator, data_key: str) -> dict:
             ),
         }
 
-    if data_key in ("advies_financieel_v2", "advies_omvormer_v2", "advies_capaciteit_v2", "advies_levensduur_v2"):
-        base = data_key.replace("advies_", "").replace("_v2", "")
-        score = d.get(f"advies_{base}_v2_score", 0.5)
-        return {
-            "score_0_1": score,
-            "alternatief": d.get(f"advies_{base}_v2_alt", ""),
-            "systeem_kostprijs_euro": c._config.get("system_cost_euro", 15000.0),
-            "huidige_hardware": f"{c._bat_profile.model} x{c._modules} + {c._inv_profile.model}",
-            "actieve_dagen": round(d.get("_advisor_days", 0.0), 1),
-            "samenvatting": d.get("advies_systeem_samenvatting", ""),
-        }
-
     if data_key == "plan_savings_24h":
         return {
             "basis": "Geschatte ontlading × verwachte prijs per duur uur",
-            "plan_horizon_uur": OPTIMIZER_PLAN_HORIZON_H,
+            "plan_stappen": len(c._plan),
             "profiel_betrouwbaar": d.get("profile_pct", 0) >= 100,
         }
 

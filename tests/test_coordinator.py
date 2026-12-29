@@ -1,0 +1,200 @@
+"""Coordinator-tests voor BatteryCoordinator (sensor.py).
+
+sensor.py importeert echte homeassistant.*-modules (SensorEntity e.d.), dus
+deze module heeft het 'homeassistant' pip-pakket nodig om te kunnen draaien.
+Dat hoort hier niet als test-dependency bij te komen (de integratie zelf
+draait altijd binnen een HA-core die het al meelevert) -- als het ontbreekt
+(bv. in een losse dev-sandbox) slaat deze hele module zichzelf over i.p.v.
+te falen.
+"""
+import os
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(__file__))
+from fakes import FakeHass  # noqa: E402
+
+try:
+    import homeassistant  # noqa: F401
+    HAS_HA = True
+except ImportError:
+    HAS_HA = False
+
+if HAS_HA:
+    REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, REPO_ROOT)
+    from custom_components.sim_3phase_battery import sensor as sensor_mod
+    from custom_components.sim_3phase_battery import dp_optimizer
+
+
+def _base_config():
+    return {
+        "battery_model": "US5000",
+        "inverter_model": "MultiPlus-II 48/5000",
+        "battery_modules": 2,
+        "min_soc": 10.0,
+        "l1_import_kw": "sensor.l1_import",
+        "l1_export_kw": "sensor.l1_export",
+        "l2_import_kw": "sensor.l2_import",
+        "l2_export_kw": "sensor.l2_export",
+        "l3_import_kw": "sensor.l3_import",
+        "l3_export_kw": "sensor.l3_export",
+        "fuse_ampere": 25.0,
+        "fuse_safety_pct": 90.0,
+    }
+
+
+def _make_coordinator(hass, config=None):
+    return sensor_mod.BatteryCoordinator(hass, config or _base_config(), "test_entry")
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestDispatchSelfConsume(unittest.TestCase):
+    def setUp(self):
+        self.c = _make_coordinator(FakeHass())
+
+    def test_balanced_house_no_discharge(self):
+        # L1 importeert 1000W, L2+L3 exporteren samen evenveel -> huis-totaal
+        # ~0. Saldering betekent: geen eigenverbruik-ontlading nodig, ook al
+        # importeert L1 zelf wel.
+        targets = self.c._dispatch_self_consume(
+            p_net_phases=[1000.0, -500.0, -500.0], p_net_real=0.0,
+            inv_max_per_phase=4000.0, max_discharge_w=12000.0,
+        )
+        self.assertEqual(targets, [0.0, 0.0, 0.0])
+
+    def test_positive_total_distributes_over_importing_phases_only(self):
+        # L1 importeert 900W, L2 importeert 300W, L3 exporteert 200W.
+        # Huis-totaal = 900+300-200 = 1000W. Alleen L1/L2 mogen ontladen,
+        # naar rato van hun aandeel in de totale import (900+300=1200).
+        targets = self.c._dispatch_self_consume(
+            p_net_phases=[900.0, 300.0, -200.0], p_net_real=1000.0,
+            inv_max_per_phase=4000.0, max_discharge_w=12000.0,
+        )
+        self.assertEqual(targets[2], 0.0)
+        self.assertAlmostEqual(targets[0], 1000.0 * (900.0 / 1200.0), places=3)
+        self.assertAlmostEqual(targets[1], 1000.0 * (300.0 / 1200.0), places=3)
+
+    def test_never_exceeds_per_phase_inverter_limit(self):
+        # Alle 3 fasen importeren zwaar; totaal ruim boven wat 1 fase aankan.
+        # Geen enkele fase mag boven zijn eigen omvormer-/pack-limiet komen,
+        # het overschot wordt herverdeeld naar fasen met nog headroom.
+        targets = self.c._dispatch_self_consume(
+            p_net_phases=[5000.0, 5000.0, 5000.0], p_net_real=15000.0,
+            inv_max_per_phase=4000.0, max_discharge_w=9000.0,
+        )
+        per_phase_limit = min(4000.0, 9000.0 / 3)
+        for t in targets:
+            self.assertLessEqual(t, per_phase_limit + 1e-6)
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestRampAntiFlapper(unittest.TestCase):
+    def test_discharge_ramp_limits_step_per_cycle(self):
+        c = _make_coordinator(FakeHass())
+        dt = 1.0
+        max_step = sensor_mod.CHARGE_RAMP_W_PER_S * dt
+        first = c._ramp_discharge(0, 5000.0, dt)
+        self.assertAlmostEqual(first, max_step)
+        second = c._ramp_discharge(0, 5000.0, dt)
+        self.assertAlmostEqual(second, max_step * 2)
+
+    def test_charge_and_discharge_ramps_are_independent(self):
+        c = _make_coordinator(FakeHass())
+        c._ramp_charge(0, 2000.0, 1.0)
+        self.assertEqual(c._discharge_ramp_w[0], 0.0)
+        self.assertGreater(c._charge_ramp_w[0], 0.0)
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestWindowsFromPlan(unittest.TestCase):
+    def test_isolated_single_step_gap_is_merged(self):
+        c = _make_coordinator(FakeHass())
+        c._plan_step_hours = 0.25
+        step = timedelta(hours=0.25)
+        base = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+        plan = {}
+        # 3 kwartieren CHARGE_GRID, dan 1 kwartier IDLE (ruis), dan nog 2
+        # kwartieren CHARGE_GRID -- moet als één aaneengesloten venster tonen.
+        for i, mode in enumerate(
+            [dp_optimizer.MODE_CHARGE_GRID] * 3
+            + [dp_optimizer.MODE_IDLE]
+            + [dp_optimizer.MODE_CHARGE_GRID] * 2
+        ):
+            plan[base + i * step] = {"target_mode": mode}
+        c._set_plan(plan)
+        result = c._windows_from_plan()
+        self.assertEqual(result.count("⚡"), 1)
+
+    def test_isolated_single_step_window_is_dropped(self):
+        # Eén kwartier DISCHARGE_SELL, geïsoleerd tussen twee CHARGE_GRID-
+        # stukken -- ruis van een andere strategie, geen eigen venster waard.
+        c = _make_coordinator(FakeHass())
+        c._plan_step_hours = 0.25
+        step = timedelta(hours=0.25)
+        base = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+        plan = {
+            base: {"target_mode": dp_optimizer.MODE_CHARGE_GRID},
+            base + step: {"target_mode": dp_optimizer.MODE_DISCHARGE_SELL},
+            base + 2 * step: {"target_mode": dp_optimizer.MODE_CHARGE_GRID},
+        }
+        c._set_plan(plan)
+        result = c._windows_from_plan()
+        self.assertNotIn("💶", result)
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestHandleP1UpdateFuseProtection(unittest.TestCase):
+    def test_heavy_l1_import_blocks_charge_on_that_phase_only(self):
+        import asyncio
+
+        hass = FakeHass()
+        hass.states.set("sensor.l1_import", "6.0")
+        hass.states.set("sensor.l1_export", "0")
+        hass.states.set("sensor.l2_import", "0")
+        hass.states.set("sensor.l2_export", "0")
+        hass.states.set("sensor.l3_import", "0")
+        hass.states.set("sensor.l3_export", "0")
+        c = _make_coordinator(hass)
+
+        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        c._plan_step_hours = 1.0
+        c._set_plan({
+            now_utc: {
+                "target_mode": dp_optimizer.MODE_CHARGE_GRID,
+                "action_kwh": 30.0,
+                "soc_floor": 10.0,
+                "soc_ceiling": 90.0,
+            }
+        })
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertEqual(c.data["p1"], 0.0)
+        self.assertGreater(c.data["p2"], 0.0)
+        self.assertGreater(c.data["p3"], 0.0)
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestUpdateGapTransparency(unittest.TestCase):
+    def test_large_gap_is_logged_and_counted(self):
+        import asyncio
+
+        hass = FakeHass()
+        for i in range(1, 4):
+            hass.states.set(f"sensor.l{i}_import", "0")
+            hass.states.set(f"sensor.l{i}_export", "0")
+        c = _make_coordinator(hass)
+        self.assertEqual(c.data["_update_gaps_count"], 0)
+
+        c._last_run = datetime.now() - timedelta(seconds=120)
+        asyncio.run(c.handle_p1_update())
+
+        self.assertEqual(c.data["_update_gaps_count"], 1)
+        self.assertGreaterEqual(c.data["_last_update_gap_s"], 100.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

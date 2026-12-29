@@ -69,7 +69,7 @@ Configurable from 1 to 16 modules in parallel — from 2.4 kWh to 76.8 kWh. The 
 BatteryLabs now works like a real battery-plus-inverter product: just two modes, both always active without any "which strategy should I pick" decision to make.
 
 ### ⚡ Automatisch (Automatic)
-The normal, always-on mode. Combines your consumption profile, PV production forecast, and (if configured) hourly price data into a continuously-updated **optimal plan**, computed by the dynamic-programming optimizer. The integration independently decides when to charge, when to discharge, and when to hold — weighing real battery wear cost against the savings, with the sole goal of maximizing self-consumption and minimizing energy costs. While the learning profile is still young (first 2 weeks), planning leans more on simple price arbitrage; it automatically leans more heavily on your learned consumption pattern as more data comes in, and is fully reliable after 4 weeks. You can track progress via the *Learning Profile Progress* sensor.
+The normal, always-on mode. Combines your consumption profile, PV production forecast, and (if configured) hourly price data into a continuously-updated **optimal plan**, computed by the dynamic-programming optimizer. As of 6.0.0, that plan is the single source of truth: the live dispatch loop (which runs every few seconds on your P1 data) simply executes whatever the plan says for the current step — charge from the grid, discharge to sell, cover self-consumption, or hold — there's no separate live decision logic anymore. Solar surplus is the one exception and always takes priority: charging on free PV production happens regardless of what the plan says. Self-consumption discharge is phase-saldering-aware — it only discharges on phases that are actually importing, in proportion to their share of the total import, never past that phase's own inverter limit. While the learning profile is still young (first 2 weeks), planning leans more on simple price arbitrage; it automatically leans more heavily on your learned consumption pattern as more data comes in, and is fully reliable after 4 weeks. You can track progress via the *Learning Profile Progress* sensor.
 
 ### 🔋 Noodlading (Volladen) — Force charge
 The battery charges to 100% as fast as possible. Handy for when a power outage is expected, or if you manually want to build up a full charge. Switch back to Automatisch when you're done.
@@ -91,7 +91,6 @@ Copy the `sim_3phase_battery` folder to your Home Assistant configuration direct
 ```
 /config/custom_components/sim_3phase_battery/
 ├── __init__.py
-├── advisor.py
 ├── button.py
 ├── config_flow.py
 ├── const.py
@@ -99,7 +98,6 @@ Copy the `sim_3phase_battery` folder to your Home Assistant configuration direct
 ├── forecast_learning.py
 ├── hardware_profiles.py
 ├── manifest.json
-├── number.py
 ├── select.py
 └── sensor.py
 ```
@@ -172,13 +170,14 @@ background and can be unhidden via **Settings → Devices & Services → Entitie
 | Huisreserve SoC | Dynamic floor protecting household consumption from being sold off |
 | Reset Leerprofiel (button) | Restarts the learning process |
 
-### Removed entirely as of 5.0.0
+### Removed entirely as of 5.0.0 / 6.0.0
 Everything else from earlier versions — DC current/voltage, per-phase inverter power/temperature/
 status, cycle count, round-trip efficiency, health-check text, P1/netto-P1 sim values, solar-to-
-battery/grid split, the advisor/score engine (`score_*`/`advies_*`, both v1 and v2), forecast-
-learning accuracy/summary, SoH degradation rate, day-spread/arbitrage/DP-cost diagnostics, and
-learning-profile progress — is **gone**, not just hidden. The underlying calculations that feed
-the plan and advisor logic keep running internally; there's just no entity exposing them anymore.
+battery/grid split, forecast-learning accuracy/summary, SoH degradation rate, day-spread/arbitrage/
+DP-cost diagnostics, and learning-profile progress — is **gone**, not just hidden. As of 6.0.0 the
+advisor/score engine (`score_*`/`advies_*`, both v1 and v2) and the separate live-dispatch block-
+search/price-classification logic are gone from the code itself, not just from the entity list —
+the DP optimizer's plan is now the only thing driving dispatch (see "The two modes" above).
 
 ---
 
@@ -272,14 +271,12 @@ The integration expects kW. Create a `template sensor` in HA that divides the va
 ### Files
 | File | Function |
 |---|---|
-| `hardware_profiles.py` | Datasheet profiles for Pylontech & Victron, incl. degradation-per-cycle model |
-| `sensor.py` | Coordinator, simulation logic, all sensors |
-| `dp_optimizer.py` | Dynamic-programming planner (wear-cost based, hour or quarter-hour resolution) |
+| `hardware_profiles.py` | Datasheet profiles for Pylontech & Victron, incl. degradation-per-cycle model and SoC-dependent charge taper |
+| `sensor.py` | Coordinator, simulation logic, all sensors — live dispatch directly executes the DP plan |
+| `dp_optimizer.py` | Dynamic-programming planner (wear-cost based, hour or quarter-hour resolution); each step's result also carries the dispatch mode (`CHARGE_GRID`/`DISCHARGE_SELL`/`SELF_CONSUME`/`IDLE`) that the live loop executes |
 | `forecast_learning.py` | EMA self-correction of PV/consumption predictions vs. reality |
-| `advisor.py` | Hardware-sizing advisor logic |
 | `config_flow.py` | Configuration form (setup & edit) |
 | `select.py` | Mode dropdown (Automatisch / Noodlading) |
-| `number.py` | Unused since 5.0.0 — peak shaving now uses fixed internal defaults instead of adjustable sliders |
 | `button.py` | Reset learning profile button |
 | `const.py` | All constants and threshold values |
 
@@ -292,6 +289,7 @@ The integration writes two files to your HA config directory:
 ### Version history
 | Version | Highlights |
 |---|---|
+| 6.0.0 | DP optimizer becomes the single source of dispatch truth — the separate live block-search/price-classification logic is removed, live dispatch now executes the DP plan's per-step mode directly. Phase-saldering-aware self-consumption (discharge distributed only over importing phases, proportional to import share, capped per phase). Discharge ramping (not just charge). SoC-dependent charge taper above 85%. `contract_type` and the advisor/score engine code removed entirely. Missed-update gaps (e.g. HA restarts) are now logged and counted instead of silently clipped. |
 | 5.0.0 | Simplified to two modes (Automatisch/Noodlading), economic wear-cost optimizer (replacing the manual cycle budget), real hourly forecast.solar PV data with self-correcting forecast learning, entity set trimmed to a generic-commercial-system level (most diagnostic sensors removed entirely; a handful stay hidden to back the included dashboard cards) |
 | 4.0.0 | Smart Pro optimizer, learning process, hardware profiles, attribute layer |
 | 3.0.0 | Bug fixes, async I/O, per-phase sim_p sensors, cleanup on unload |
