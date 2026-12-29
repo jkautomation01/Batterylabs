@@ -32,7 +32,8 @@ from .const import (
     BATTERY_HEATER_POWER_W, BATTERY_HEATER_SETPOINT_C, BATTERY_HEATER_HYSTERESIS_C,
     FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT, GRID_VOLTAGE_V,
     SOH_WARNING_THRESHOLD, TEMP_BAT_WARNING_HIGH, TEMP_BAT_CAUTION_LOW,
-    MODE_AUTO, MODE_FORCE, ALL_MODES,
+    MODE_AUTO, MODE_FORCE_CHARGE, MODE_SELF_CONSUME_ONLY, MODE_DISCHARGE_ONLY, MODE_HOLD, ALL_MODES,
+    SELF_CONSUME_RESERVE_MARGIN_PCT, SELL_RESERVE_MIN_SOC_MARGIN_PCT,
     PROFILE_STATUS_LEARNING, PROFILE_STATUS_ACTIVE_LIMITED, PROFILE_STATUS_ACTIVE_RELIABLE,
 )
 from .hardware_profiles import PYLONTECH_PROFILES, VICTRON_PROFILES
@@ -445,15 +446,6 @@ class BatteryCoordinator:
                 return self._safe_state(sensor_id, fallback=float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR)))
         return float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
 
-    def _get_sell_gate_price(self) -> float:
-        """Of verkopen uberhaupt aan mag staat los van de Zonnebonus-schatting
-        (die een onzekere 10%-opslag meerekent) -- gebruikt de live
-        terugleversensor als die is ingesteld, anders het vaste tarief."""
-        sensor_id = self._config.get("feed_in_tariff_sensor", "")
-        if sensor_id:
-            return self._safe_state(sensor_id, fallback=float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR)))
-        return float(self._config.get("feed_in_tariff_eur", FEED_IN_TARIFF_DEFAULT_EUR))
-
     def _estimate_zonnebonus_price(self) -> float:
         """Zonneplan Zonnebonus: 10% opslag op (kale marktprijs + €0,02/kWh
         inkoopvergoeding), alleen tussen zonsopkomst en zonsondergang en
@@ -544,7 +536,27 @@ class BatteryCoordinator:
                 _LOGGER.debug("BatteryLabs: prijsentry overgeslagen: %s", exc)
 
         result.sort(key=lambda x: x["hour"])
-        return result
+        # Voorbije stappen eruit: de prijslijst begint een dag terug, en met de
+        # grens van MAX_DP_PLAN_STEPS zou het plan anders eindigen voor nu.
+        step = timedelta(hours=_detect_step_hours(result))
+        now = datetime.now(timezone.utc)
+        return [e for e in result if e["hour"] + step > now]
+
+    def _plan_blocks(self) -> list:
+        """Aaneengesloten laad- en ontlaadblokken uit het plan met echte tijden,
+        voor grafieken. Ontladen is zowel verkopen als het eigen huis voeden."""
+        step = timedelta(hours=self._plan_step_hours or 1.0)
+        kinds = {MODE_CHARGE_GRID: "laden", MODE_DISCHARGE_SELL: "ontladen", MODE_SELF_CONSUME: "ontladen"}
+        blocks = []
+        for ts in self._plan_keys_sorted:
+            kind = kinds.get(self._plan[ts].get("target_mode"))
+            if not kind:
+                continue
+            if blocks and blocks[-1][2] == kind and blocks[-1][1] == ts:
+                blocks[-1][1] = ts + step
+            else:
+                blocks.append([ts, ts + step, kind])
+        return [{"van": a.isoformat(), "tot": b.isoformat(), "soort": k} for a, b, k in blocks]
 
     def _windows_from_plan(self) -> str:
         """Leidt laad_verkoop_vensters rechtstreeks af uit het DP-plan (self._plan):
@@ -886,6 +898,34 @@ class BatteryCoordinator:
     def _ramp_discharge(self, i: int, target_w: float, dt: float) -> float:
         return self._ramp_power(i, target_w, dt, self._discharge_ramp_w)
 
+    def _dispatch_solar_charge(self, i: int, p_phase: float, house_has_solar_surplus: bool,
+                                soc: float, charge_ceiling: float, max_charge_w: float,
+                                inv_max_per_phase: float, dt: float):
+        """Zon-overschot-laden voor fase i -- heeft in elke modus die 'm
+        aanroept (auto/self_consume_only/discharge_only) altijd voorrang,
+        maar alleen als het huis als geheel exporteert (anders is een enkele
+        exporterende fase bij fase-onbalans geen PV-overschot). Retourneert
+        het geladen vermogen (W), of None als deze regel niet van toepassing is."""
+        if not (house_has_solar_surplus and p_phase < -SOLAR_SURPLUS_PHASE_THRESHOLD_W and soc < charge_ceiling):
+            return None
+        target = min(abs(p_phase), inv_max_per_phase, max_charge_w / 3)
+        charged = self._ramp_charge(i, target, dt)
+        self._discharge_ramp_w[i] = 0.0
+        return charged
+
+    def _finish_cycle_flags(self, soc: float, soc_charge_max: float,
+                             ps_active_this_cycle: bool, sell_active: bool) -> None:
+        """Gemeenschappelijke staart na de per-fase dispatch-loop (auto/
+        self_consume_only/discharge_only): peak-shaving/verkoop-status en de
+        laadplafond-hysteresis (99,9% -> 98,9%)."""
+        self.data["peak_shaving_actief"] = ps_active_this_cycle
+        self._sell_active = sell_active
+        self.data["verkoop_actief"] = sell_active
+        if soc >= soc_charge_max:
+            self._soc_full_hold = True
+        elif soc < soc_charge_max - 1.0:
+            self._soc_full_hold = False
+
     def _dispatch_self_consume(self, p_net_phases: list, p_net_real: float,
                                 inv_max_per_phase: float, max_discharge_w: float) -> list:
         """Fase-saldering-aware eigenverbruik-ontlading: bepaalt eerst het
@@ -1019,13 +1059,75 @@ class BatteryCoordinator:
         target_mode = None
         current_plan = None
 
-        if mode == MODE_FORCE:
+        if mode == MODE_FORCE_CHARGE:
             if soc < SOC_CHARGE_MAX:
                 charge_per_phase = min(inv_max_per_phase, max_charge_w / 3)
                 p_bat_phases = [charge_per_phase] * 3
             self.data["peak_shaving_actief"] = False
             self._sell_active = False
             self.data["verkoop_actief"] = False
+
+        elif mode == MODE_HOLD:
+            # Bevriest laden én ontladen volledig -- ook gratis PV-overschot
+            # wordt hier bewust genegeerd (dit is de enige modus die dat doet).
+            # Veiligheid (dt-gap, batterijverwarming, hoofdzekering) blijft
+            # hierboven altijd actief, ongeacht modus.
+            self._charge_ramp_w = [0.0, 0.0, 0.0]
+            self._discharge_ramp_w = [0.0, 0.0, 0.0]
+            self.data["peak_shaving_actief"] = False
+            self._sell_active = False
+            self.data["verkoop_actief"] = False
+
+        elif mode in (MODE_SELF_CONSUME_ONLY, MODE_DISCHARGE_ONLY):
+            # Handmatige overrides zonder DP-handel: alleen PV-overschot +
+            # resp. fase-saldering-aware eigenverbruik, of vol geforceerd
+            # ontladen tot de verkoop-vloer. Geen netladen, geen DP-plan.
+            charge_ceiling = SOC_CHARGE_MAX - (1.0 if self._soc_full_hold else 0.0)
+            house_has_solar_surplus = p_net_real < -SOLAR_SURPLUS_PHASE_THRESHOLD_W
+
+            if mode == MODE_SELF_CONSUME_ONLY:
+                discharge_floor = min_soc + SELF_CONSUME_RESERVE_MARGIN_PCT
+                self_consume_targets = self._dispatch_self_consume(
+                    p_net_phases, p_net_real, inv_max_per_phase, max_discharge_w,
+                )
+            else:
+                sell_reserve_soc = float(self._config.get("sell_reserve_soc", 30.0))
+                discharge_floor = max(min_soc + SELL_RESERVE_MIN_SOC_MARGIN_PCT, sell_reserve_soc)
+                self_consume_targets = None
+
+            for i in range(3):
+                p_phase = p_net_phases[i]
+
+                charged = self._dispatch_solar_charge(
+                    i, p_phase, house_has_solar_surplus, soc, charge_ceiling,
+                    max_charge_w, inv_max_per_phase, dt,
+                )
+                if charged is not None:
+                    p_bat_phases[i] = charged
+                    continue
+
+                self._charge_ramp_w[i] = 0.0
+
+                soc_ok = (soc > discharge_floor) or (self._ps_active and soc > discharge_floor - 1.5)
+                if soc_ok:
+                    if mode == MODE_DISCHARGE_ONLY:
+                        raw_target = min(inv_max_per_phase, max_discharge_w / 3)
+                        deliver = self._ramp_discharge(i, raw_target, dt)
+                        p_bat_phases[i] = -deliver
+                        if deliver > POWER_ACTIVE_THRESHOLD_W:
+                            ps_active_this_cycle = True
+                            sell_active = True
+                        continue
+                    elif self_consume_targets[i] > 0:
+                        deliver = self._ramp_discharge(i, self_consume_targets[i], dt)
+                        p_bat_phases[i] = -deliver
+                        if deliver > POWER_ACTIVE_THRESHOLD_W:
+                            ps_active_this_cycle = True
+                        continue
+
+                self._discharge_ramp_w[i] = 0.0
+
+            self._finish_cycle_flags(soc, SOC_CHARGE_MAX, ps_active_this_cycle, sell_active)
 
         elif mode == MODE_AUTO:
 
@@ -1045,6 +1147,8 @@ class BatteryCoordinator:
             # per-stap SoC-traject over de volledige horizon.
             discharge_floor = current_plan.get("soc_floor", min_soc + 2.0) if current_plan else min_soc + 2.0
             discharge_floor = max(min_soc, discharge_floor)
+            sell_reserve_soc = float(self._config.get("sell_reserve_soc", 30.0))
+            sell_floor = max(min_soc + SELL_RESERVE_MIN_SOC_MARGIN_PCT, sell_reserve_soc)
 
             house_has_solar_surplus = p_net_real < -SOLAR_SURPLUS_PHASE_THRESHOLD_W
 
@@ -1073,10 +1177,12 @@ class BatteryCoordinator:
                 #    het DP-plan (opladen op gratis energie is nooit verkeerd),
                 #    maar alleen als het huis als geheel exporteert (anders is
                 #    een enkele exporterende fase bij fase-onbalans geen PV-overschot).
-                if house_has_solar_surplus and p_phase < -SOLAR_SURPLUS_PHASE_THRESHOLD_W and soc < charge_ceiling:
-                    target = min(abs(p_phase), inv_max_per_phase, max_charge_w / 3)
-                    p_bat_phases[i] = self._ramp_charge(i, target, dt)
-                    self._discharge_ramp_w[i] = 0.0
+                charged = self._dispatch_solar_charge(
+                    i, p_phase, house_has_solar_surplus, soc, charge_ceiling,
+                    max_charge_w, inv_max_per_phase, dt,
+                )
+                if charged is not None:
+                    p_bat_phases[i] = charged
                     continue
 
                 # 2. DP-plan: laden op het net.
@@ -1091,15 +1197,19 @@ class BatteryCoordinator:
 
                 # 2b. DP-plan: verkopen -- vol beschikbaar ontlaadvermogen, het
                 #     huisverbruik wordt hierdoor altijd mee gedekt en het
-                #     overschot gaat het net op.
+                #     overschot gaat het net op. Harde vloer als guard tegen
+                #     SoC-drift t.o.v. het geplande traject (de DP respecteert
+                #     min_soc zelf al bij het plannen, dit is een extra net).
                 if target_mode == MODE_DISCHARGE_SELL:
-                    raw_target = min(inv_max_per_phase, max_discharge_w / 3)
-                    deliver = self._ramp_discharge(i, raw_target, dt)
-                    p_bat_phases[i] = -deliver
-                    if deliver > POWER_ACTIVE_THRESHOLD_W:
-                        ps_active_this_cycle = True
-                        sell_active = True
-                    continue
+                    sell_soc_ok = (soc > sell_floor) or (self._ps_active and soc > sell_floor - 1.5)
+                    if sell_soc_ok:
+                        raw_target = min(inv_max_per_phase, max_discharge_w / 3)
+                        deliver = self._ramp_discharge(i, raw_target, dt)
+                        p_bat_phases[i] = -deliver
+                        if deliver > POWER_ACTIVE_THRESHOLD_W:
+                            ps_active_this_cycle = True
+                            sell_active = True
+                        continue
 
                 # 3. DP-plan: eigenverbruik -- fase-saldering-aware, zie
                 #    _dispatch_self_consume(). Alleen uitvoeren als de DP dit
@@ -1119,14 +1229,7 @@ class BatteryCoordinator:
                 #    standby -- reserve beschermd, het net dekt het verbruik.
                 self._discharge_ramp_w[i] = 0.0
 
-            self.data["peak_shaving_actief"] = ps_active_this_cycle
-            self._sell_active = sell_active
-            self.data["verkoop_actief"] = sell_active
-
-            if soc >= SOC_CHARGE_MAX:
-                self._soc_full_hold = True
-            elif soc < SOC_CHARGE_MAX - 1.0:
-                self._soc_full_hold = False
+            self._finish_cycle_flags(soc, SOC_CHARGE_MAX, ps_active_this_cycle, sell_active)
         self._ps_active = ps_active_this_cycle
 
         p_total_raw = sum(p_bat_phases)
@@ -1286,7 +1389,7 @@ class BatteryCoordinator:
         )
 
         self._update_actie_uitleg(p_total_raw, p_net_phases, price, soc, min_soc,
-                                   target_mode, current_plan)
+                                   target_mode, current_plan, mode)
 
         if (now - self._last_save).total_seconds() >= SAVE_INTERVAL_S:
             self._last_save = now
@@ -1299,17 +1402,28 @@ class BatteryCoordinator:
                 pass
 
     def _update_actie_uitleg(self, p_total_raw, p_net_phases, price,
-                              soc, min_soc, target_mode=None, current_plan=None):
+                              soc, min_soc, target_mode=None, current_plan=None,
+                              mode=MODE_AUTO):
         """Leest -- i.p.v. de dispatch opnieuw te interpreteren -- rechtstreeks
         het DP-plan (target_mode/reason/price_eur) dat handle_p1_update net
-        heeft uitgevoerd. Eén waarheidsbron, geen losse re-classificatie."""
+        heeft uitgevoerd. Eén waarheidsbron, geen losse re-classificatie.
+        `mode` onderscheidt DP-gestuurde tekst (auto) van handmatige overrides."""
         p_net_total = sum(p_net_phases)
         p_bat = p_total_raw
         current_plan = current_plan or {}
 
         uitleg = ""
         reden  = ""
-        if abs(p_bat) < POWER_ACTIVE_THRESHOLD_W:
+        if mode == MODE_HOLD:
+            uitleg = "⏸ Vasthouden (handmatige modus) — laden en ontladen bevroren"
+            reden  = f"Handmatig ingesteld. SoC {soc:.0f}% blijft ongewijzigd (afgezien van veiligheid)."
+
+        elif mode == MODE_FORCE_CHARGE and p_bat > POWER_ACTIVE_THRESHOLD_W:
+            kw = p_bat / 1000
+            uitleg = f"⚡ Noodlading {kw:.1f} kW (handmatige modus) — laden tot volledig vol"
+            reden  = f"Handmatig ingesteld, negeert prijs en DP-plan. SoC {soc:.0f}%."
+
+        elif abs(p_bat) < POWER_ACTIVE_THRESHOLD_W:
             if soc <= min_soc + 0.2:
                 uitleg  = f"⏸ Batterij in rust — SoC {soc:.0f}% op minimum ({min_soc:.0f}%)"
                 reden   = "Batterij beschermt zichzelf. Zodra SoC stijgt boven minimum herstart de sturing."
@@ -1352,16 +1466,18 @@ class BatteryCoordinator:
             # moment ook om te verkopen aan het net.
             kw = abs(p_bat) / 1000
             huis_kw = max(0.0, p_net_total) / 1000
-            if target_mode == MODE_DISCHARGE_SELL:
+            if target_mode == MODE_DISCHARGE_SELL or mode == MODE_DISCHARGE_ONLY:
                 feed_in_price = self._get_feed_in_price()
                 export_kw = max(0.0, kw - huis_kw)
                 opbrengst = export_kw * feed_in_price
-                uitleg = f"💶 Verkopen {kw:.1f} kW — DP-plan: duurste blok, batterij exporteert naar het net"
+                bron = "handmatige modus" if mode == MODE_DISCHARGE_ONLY else "DP-plan: duurste blok"
+                uitleg = f"💶 Verkopen {kw:.1f} kW — {bron}, batterij exporteert naar het net"
                 reden  = (f"Huisverbruik gedekt + {export_kw:.1f} kW export. "
                           f"Opbrengst ~€{opbrengst:.4f}/uur bij €{feed_in_price:.4f}/kWh terugleverprijs.")
             else:
                 bespaard = huis_kw * price
-                uitleg = f"🏠 Eigenverbruik — {huis_kw:.1f} kW huis gedekt vanuit batterij"
+                suffix = " (handmatige modus)" if mode == MODE_SELF_CONSUME_ONLY else ""
+                uitleg = f"🏠 Eigenverbruik{suffix} — {huis_kw:.1f} kW huis gedekt vanuit batterij"
                 reden  = (f"Batterij levert {kw:.1f} kW aan het huis (SoC {soc:.0f}%, reserve {min_soc:.0f}%). "
                           f"Netimport vermeden, besparing ~€{bespaard:.4f}/uur bij €{price:.4f}/kWh.")
 
@@ -1474,7 +1590,11 @@ class BatteryCoordinator:
             self.data["arbitrage_actief"] = spread_scale_now > 0.0
 
             now_utc_check = now_local.astimezone(timezone.utc)
-            plan_needs_rebuild = not self._plan or not self._plan_entry_at(now_utc_check)
+            # Elk uur opnieuw, zodat nieuwe prijzen en de echte SoC meetellen.
+            plan_needs_rebuild = (
+                not self._plan or not self._plan_entry_at(now_utc_check)
+                or self._last_plan_hour != now_local.hour
+            )
             if plan_needs_rebuild and not self._dp_building:
                 await self._build_plan_dp(now_local, price_forecast, profile_weight=profile_weight)
                 self._last_plan_hour = now_local.hour
@@ -1965,6 +2085,9 @@ def _build_attributes(coordinator, data_key: str) -> dict:
             "verbruik_forecast_24h": d.get("verbruik_forecast_w", []),
             "pv_forecast_24h": d.get("_pv_hourly", []),
         }
+
+    if data_key == "laad_verkoop_vensters":
+        return {"blokken": c._plan_blocks()}
 
     if data_key == "plan_soc_target":
         return {

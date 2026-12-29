@@ -48,12 +48,33 @@ entiteit.
 
 ## 4. Live dispatch — DP-plan is de enige waarheidsbron
 
-Twee modi, ingesteld via de "BatteryLabs Strategie"-select (`ALL_MODES`
-bevat alleen deze twee — er is geen dode derde tak meer):
+Vijf modi, ingesteld via de "BatteryLabs Strategie"-select (`ALL_MODES`).
+Onafhankelijk van de gekozen modus blijft altijd actief, bovenaan
+`handle_p1_update`: dt-gap-transparantie, batterijverwarming, en de
+hoofdzekering-capaciteitsberekening per fase.
 
-### Noodlading (Volladen) — `MODE_FORCE`
+### Noodlading (Volladen) — `MODE_FORCE_CHARGE`
 Laadt onvoorwaardelijk op elke fase tot 99,9%, zo snel als omvormer/batterij
 toestaan. Geen prijs- of SoC-logica.
+
+### Vasthouden — `MODE_HOLD`
+Bevriest laden én ontladen volledig — ook zon-overschot wordt genegeerd (de
+enige modus die dat doet; elke andere modus laat PV-overschot altijd door).
+Alleen de altijd-actieve veiligheidslaag hierboven blijft draaien.
+
+### Eigenverbruik — `MODE_SELF_CONSUME_ONLY`
+Handmatige override zonder DP-handel: zon-overschot laden (regel 1 hieronder,
+via `_dispatch_solar_charge`) + fase-saldering-aware eigenverbruik-ontlading
+(`_dispatch_self_consume`, dezelfde methode als `auto`'s `SELF_CONSUME`-tak)
+tot vloer `min_soc + 2%`. Geen netladen, geen bewuste verkoop, DP-plan wordt
+niet gelezen.
+
+### Alleen Ontladen / Verkopen — `MODE_DISCHARGE_ONLY`
+Handmatige override: zon-overschot laden + geforceerd vol ontlaadvermogen
+(zelfde patroon als `auto`'s `DISCHARGE_SELL`-tak: huisverbruik wordt
+automatisch gedekt, het overschot gaat het net op) tot vloer
+`max(min_soc + 10%, sell_reserve_soc)`. Geen netladen, niet prijs-gated — dit
+is een bewuste handmatige beslissing, los van de DP.
 
 ### Automatisch — `MODE_AUTO`
 Per update-cyclus wordt per fase een vaste regel-hiërarchie doorlopen. In
@@ -72,7 +93,13 @@ plan, zie §5) en voert `current_plan["target_mode"]` uit:
    `_ramp_charge` (geen sprongen groter dan `CHARGE_RAMP_W_PER_S × dt`).
 3. **`DISCHARGE_SELL`** — ontladen op vol beschikbaar vermogen (niet beperkt
    tot het huisverbruik van die fase: het overschot gaat bewust het net op),
-   nu ook via ramp (`_ramp_discharge`, zelfde snelheid als laden).
+   via ramp (`_ramp_discharge`, zelfde snelheid als laden), begrensd door een
+   harde vloer `max(min_soc + 10%, sell_reserve_soc)` (met dezelfde
+   1,5%-hysteresis als de `SELF_CONSUME`-vloer hieronder) — een extra net
+   tegen SoC-drift t.o.v. het door de DP geplande traject (de DP respecteert
+   `min_soc` zelf al bij het plannen; dit vangt afwijking van de realiteit
+   t.o.v. dat plan op). Dezelfde vloer geldt voor `discharge_only` (zie
+   boven).
 4. **`SELF_CONSUME`** — fase-saldering-aware: `_dispatch_self_consume`
    bepaalt eerst het huis-totaal (`p_net_real`); is dat onder de drempel,
    geen ontlading. Is het erboven, dan wordt de benodigde ontlading verdeeld
@@ -144,8 +171,10 @@ tussen twee andere strategieën wordt weggelaten.
   `sensor` (leest `feed_in_tariff_sensor` live uit, bv.
   `sensor.zonneplan_current_return_price`), of `zonnebonus`
   (marktprijs + `market_price_markup_eur` − BTW, voor Zonnebonus-achtige
-  contracten). `_get_sell_gate_price()` bepaalt of verkopen (via
-  `DISCHARGE_SELL`) toegestaan is.
+  contracten). Of verkopen (via `DISCHARGE_SELL`/`discharge_only`)
+  daadwerkelijk doorgaat wordt bepaald door de SoC-vloer in §4, niet door
+  een losse prijspoort — de DP beslist zelf al of verkopen de moeite waard
+  is bij het plannen.
 
 ## 7. Lerend verbruiksprofiel & forecast-learning
 

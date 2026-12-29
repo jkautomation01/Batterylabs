@@ -196,5 +196,156 @@ class TestUpdateGapTransparency(unittest.TestCase):
         self.assertGreaterEqual(c.data["_last_update_gap_s"], 100.0)
 
 
+def _hass_no_load():
+    hass = FakeHass()
+    for i in range(1, 4):
+        hass.states.set(f"sensor.l{i}_import", "0")
+        hass.states.set(f"sensor.l{i}_export", "0")
+    return hass
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestModeHold(unittest.TestCase):
+    def test_hold_freezes_charge_and_discharge_ignoring_solar_and_dp(self):
+        import asyncio
+
+        hass = FakeHass()
+        hass.states.set("sensor.l1_import", "0")
+        hass.states.set("sensor.l1_export", "2.0")  # 2 kW PV-overschot
+        for i in (2, 3):
+            hass.states.set(f"sensor.l{i}_import", "0")
+            hass.states.set(f"sensor.l{i}_export", "0")
+        c = _make_coordinator(hass)
+        c.data["mode"] = sensor_mod.MODE_HOLD
+
+        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        c._plan_step_hours = 1.0
+        c._set_plan({
+            now_utc: {
+                "target_mode": dp_optimizer.MODE_CHARGE_GRID,
+                "action_kwh": 10.0,
+                "soc_floor": 10.0,
+                "soc_ceiling": 90.0,
+            }
+        })
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertEqual(c.data["p1"], 0.0)
+        self.assertEqual(c.data["p2"], 0.0)
+        self.assertEqual(c.data["p3"], 0.0)
+        self.assertFalse(c.data["verkoop_actief"])
+        self.assertFalse(c.data["peak_shaving_actief"])
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestModeSelfConsumeOnly(unittest.TestCase):
+    def test_self_consume_only_ignores_dp_discharge_sell_plan(self):
+        import asyncio
+
+        hass = FakeHass()
+        hass.states.set("sensor.l1_import", "1.0")  # 1 kW huisverbruik
+        hass.states.set("sensor.l1_export", "0")
+        for i in (2, 3):
+            hass.states.set(f"sensor.l{i}_import", "0")
+            hass.states.set(f"sensor.l{i}_export", "0")
+        c = _make_coordinator(hass)
+        c.data["mode"] = sensor_mod.MODE_SELF_CONSUME_ONLY
+
+        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        c._plan_step_hours = 1.0
+        c._set_plan({
+            now_utc: {
+                "target_mode": dp_optimizer.MODE_DISCHARGE_SELL,
+                "action_kwh": 5.0,
+                "soc_floor": 10.0,
+                "soc_ceiling": 90.0,
+            }
+        })
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertLess(c.data["p1"], 0.0)
+        self.assertFalse(c.data["verkoop_actief"])
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestModeDischargeOnly(unittest.TestCase):
+    def test_discharges_fully_even_without_house_load(self):
+        import asyncio
+
+        c = _make_coordinator(_hass_no_load())
+        c.data["mode"] = sensor_mod.MODE_DISCHARGE_ONLY
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertLess(c.data["p1"], 0.0)
+        self.assertLess(c.data["p2"], 0.0)
+        self.assertLess(c.data["p3"], 0.0)
+        self.assertTrue(c.data["verkoop_actief"])
+
+    def test_floor_blocks_discharge_below_max_min_soc_plus_10_and_sell_reserve(self):
+        import asyncio
+
+        c = _make_coordinator(_hass_no_load())
+        c.data["mode"] = sensor_mod.MODE_DISCHARGE_ONLY
+        c.data["soc"] = 25.0  # onder max(min_soc+10, sell_reserve_soc) = max(20, 30) = 30
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertEqual(c.data["p1"], 0.0)
+        self.assertEqual(c.data["p2"], 0.0)
+        self.assertEqual(c.data["p3"], 0.0)
+        self.assertFalse(c.data["verkoop_actief"])
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestAutoDischargeSellFloor(unittest.TestCase):
+    """Regressie: DISCHARGE_SELL (binnen auto/DP) krijgt nu dezelfde uniforme
+    vloer als discharge_only -- een extra net tegen SoC-drift t.o.v. het
+    geplande traject."""
+
+    def _plan_discharge_sell(self, c):
+        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        c._plan_step_hours = 1.0
+        c._set_plan({
+            now_utc: {
+                "target_mode": dp_optimizer.MODE_DISCHARGE_SELL,
+                "action_kwh": 5.0,
+                "soc_floor": 10.0,
+                "soc_ceiling": 90.0,
+            }
+        })
+
+    def test_blocks_discharge_sell_below_uniform_floor(self):
+        import asyncio
+
+        c = _make_coordinator(_hass_no_load())
+        self._plan_discharge_sell(c)
+        c.data["soc"] = 25.0  # onder max(min_soc+10, sell_reserve_soc) = 30
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertEqual(c.data["p1"], 0.0)
+        self.assertFalse(c.data["verkoop_actief"])
+
+    def test_allows_discharge_sell_above_uniform_floor(self):
+        import asyncio
+
+        c = _make_coordinator(_hass_no_load())
+        self._plan_discharge_sell(c)
+        c._last_run = datetime.now() - timedelta(seconds=10)  # soc default 50 > 30
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertLess(c.data["p1"], 0.0)
+        self.assertTrue(c.data["verkoop_actief"])
+
+
 if __name__ == "__main__":
     unittest.main()

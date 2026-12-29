@@ -64,15 +64,24 @@ Configurable from 1 to 16 modules in parallel — from 2.4 kWh to 76.8 kWh. The 
 
 ---
 
-## The two modes
+## The five modes
 
-BatteryLabs now works like a real battery-plus-inverter product: just two modes, both always active without any "which strategy should I pick" decision to make.
+BatteryLabs works like a real battery-plus-inverter product: one always-on automatic mode, plus four direct manual overrides for when you want to take the planner out of the loop temporarily.
 
 ### ⚡ Automatisch (Automatic)
-The normal, always-on mode. Combines your consumption profile, PV production forecast, and (if configured) hourly price data into a continuously-updated **optimal plan**, computed by the dynamic-programming optimizer. As of 6.0.0, that plan is the single source of truth: the live dispatch loop (which runs every few seconds on your P1 data) simply executes whatever the plan says for the current step — charge from the grid, discharge to sell, cover self-consumption, or hold — there's no separate live decision logic anymore. Solar surplus is the one exception and always takes priority: charging on free PV production happens regardless of what the plan says. Self-consumption discharge is phase-saldering-aware — it only discharges on phases that are actually importing, in proportion to their share of the total import, never past that phase's own inverter limit. While the learning profile is still young (first 2 weeks), planning leans more on simple price arbitrage; it automatically leans more heavily on your learned consumption pattern as more data comes in, and is fully reliable after 4 weeks. You can track progress via the *Learning Profile Progress* sensor.
+The normal, always-on mode. Combines your consumption profile, PV production forecast, and (if configured) hourly price data into a continuously-updated **optimal plan**, computed by the dynamic-programming optimizer. As of 6.0.0, that plan is the single source of truth: the live dispatch loop (which runs every few seconds on your P1 data) simply executes whatever the plan says for the current step — charge from the grid, discharge to sell, cover self-consumption, or hold — there's no separate live decision logic anymore. Solar surplus is the one exception and always takes priority: charging on free PV production happens regardless of what the plan says. Self-consumption discharge is phase-saldering-aware — it only discharges on phases that are actually importing, in proportion to their share of the total import, never past that phase's own inverter limit. Selling (the DP's most expensive block) now respects a hard reserve floor — `max(min_soc + 10%, sell_reserve_soc)` — as a guard against SoC drift versus the planned trajectory. While the learning profile is still young (first 2 weeks), planning leans more on simple price arbitrage; it automatically leans more heavily on your learned consumption pattern as more data comes in, and is fully reliable after 4 weeks. You can track progress via the *Learning Profile Progress* sensor.
+
+### 🏠 Eigenverbruik (Self-consumption only)
+Manual override: solar surplus charging plus phase-saldering-aware self-consumption discharge, same mechanics as `auto`, but the DP plan is ignored entirely — no grid charging, no deliberate selling. Discharges down to `min_soc + 2%`.
+
+### 💶 Alleen Ontladen / Verkopen (Discharge/sell only)
+Manual override: solar surplus charging plus forced full discharge (house load and export both, same as the DP's `DISCHARGE_SELL` behavior) down to `max(min_soc + 10%, sell_reserve_soc)`. No grid charging, and not price-gated — you've already decided to sell.
 
 ### 🔋 Noodlading (Volladen) — Force charge
 The battery charges to 100% as fast as possible. Handy for when a power outage is expected, or if you manually want to build up a full charge. Switch back to Automatisch when you're done.
+
+### ⏸ Vasthouden (Hold)
+Freezes charging and discharging completely — including solar surplus, the one thing every other mode always lets through. Only the always-on safety layer (fuse protection, battery heater, dt-gap transparency) keeps running.
 
 ---
 
@@ -151,7 +160,7 @@ expose is visible by default:
 | Besparing Totaal | Total savings in € — with break-even progress as an attribute |
 | ROI Percentage | Payback percentage based on system cost |
 | Systeem Status | Charging / Discharging / Standby |
-| BatteryLabs Strategie (select) | Mode control: Automatisch / Noodlading (Volladen) |
+| BatteryLabs Strategie (select) | Mode control: Automatisch / Eigenverbruik / Alleen Ontladen-Verkopen / Noodlading (Volladen) / Vasthouden |
 
 ### Hidden, but still live (used by the dashboard cards)
 These exist purely to back the included Lovelace cards below — they keep updating in the
@@ -276,7 +285,7 @@ The integration expects kW. Create a `template sensor` in HA that divides the va
 | `dp_optimizer.py` | Dynamic-programming planner (wear-cost based, hour or quarter-hour resolution); each step's result also carries the dispatch mode (`CHARGE_GRID`/`DISCHARGE_SELL`/`SELF_CONSUME`/`IDLE`) that the live loop executes |
 | `forecast_learning.py` | EMA self-correction of PV/consumption predictions vs. reality |
 | `config_flow.py` | Configuration form (setup & edit) |
-| `select.py` | Mode dropdown (Automatisch / Noodlading) |
+| `select.py` | Mode dropdown (5 modes, see "The five modes" above) |
 | `button.py` | Reset learning profile button |
 | `const.py` | All constants and threshold values |
 
@@ -289,7 +298,7 @@ The integration writes two files to your HA config directory:
 ### Version history
 | Version | Highlights |
 |---|---|
-| 6.0.0 | DP optimizer becomes the single source of dispatch truth — the separate live block-search/price-classification logic is removed, live dispatch now executes the DP plan's per-step mode directly. Phase-saldering-aware self-consumption (discharge distributed only over importing phases, proportional to import share, capped per phase). Discharge ramping (not just charge). SoC-dependent charge taper above 85%. `contract_type` and the advisor/score engine code removed entirely. Missed-update gaps (e.g. HA restarts) are now logged and counted instead of silently clipped. |
+| 6.0.0 | DP optimizer becomes the single source of dispatch truth — the separate live block-search/price-classification logic is removed, live dispatch now executes the DP plan's per-step mode directly. Phase-saldering-aware self-consumption (discharge distributed only over importing phases, proportional to import share, capped per phase). Discharge ramping (not just charge). SoC-dependent charge taper above 85%. `contract_type` and the advisor/score engine code removed entirely. Missed-update gaps (e.g. HA restarts) are now logged and counted instead of silently clipped. Two modes become five: `Eigenverbruik` and `Alleen Ontladen / Verkopen` (manual overrides with no DP involvement) and `Vasthouden` (freezes everything, including solar surplus) join `Automatisch` and `Noodlading (Volladen)`. `sell_reserve_soc` (already configurable, previously unused) is now an active reserve floor for selling, in both the new discharge-only mode and the DP's own sell block. |
 | 5.0.0 | Simplified to two modes (Automatisch/Noodlading), economic wear-cost optimizer (replacing the manual cycle budget), real hourly forecast.solar PV data with self-correcting forecast learning, entity set trimmed to a generic-commercial-system level (most diagnostic sensors removed entirely; a handful stay hidden to back the included dashboard cards) |
 | 4.0.0 | Smart Pro optimizer, learning process, hardware profiles, attribute layer |
 | 3.0.0 | Bug fixes, async I/O, per-phase sim_p sensors, cleanup on unload |

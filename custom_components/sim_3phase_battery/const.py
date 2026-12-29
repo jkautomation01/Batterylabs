@@ -107,8 +107,18 @@ TEMP_BAT_CAUTION_LOW = 5.0
 # Modi
 # ---------------------------------------------------------------------------
 MODE_AUTO = "Automatisch"
-MODE_FORCE = "Noodlading (Volladen)"
-ALL_MODES = [MODE_AUTO, MODE_FORCE]
+MODE_SELF_CONSUME_ONLY = "Eigenverbruik"
+MODE_DISCHARGE_ONLY = "Alleen Ontladen / Verkopen"
+MODE_FORCE_CHARGE = "Noodlading (Volladen)"
+MODE_HOLD = "Vasthouden"
+ALL_MODES = [MODE_AUTO, MODE_SELF_CONSUME_ONLY, MODE_DISCHARGE_ONLY, MODE_FORCE_CHARGE, MODE_HOLD]
+
+# Extra SoC-marge boven min_soc voor handmatige eigenverbruik-modus (zelfde
+# marge als de bestaande DP-fallback-vloer).
+SELF_CONSUME_RESERVE_MARGIN_PCT = 2.0
+# Vaste marge boven min_soc voor de verkoop-/ontlaad-vloer (discharge_only en
+# DISCHARGE_SELL), gecombineerd met sell_reserve_soc via max().
+SELL_RESERVE_MIN_SOC_MARGIN_PCT = 10.0
 
 # ---------------------------------------------------------------------------
 # Voortgangsstatus labels

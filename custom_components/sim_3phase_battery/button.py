@@ -51,5 +51,5 @@ class ProfileResetButton(ButtonEntity):
             "name": "BatteryLabs Systeem",
             "manufacturer": "BatteryLabs",
             "model": "Smart 3-Phase Simulator",
-            "sw_version": "4.0.0",
+            "sw_version": "6.0.0",
         }
