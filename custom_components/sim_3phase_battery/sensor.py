@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from homeassistant.helpers.event import async_track_time_interval, async_track_state_change_event
 from homeassistant.helpers import entity_registry as er
 from homeassistant.components.sensor import SensorEntity, SensorStateClass, SensorDeviceClass
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.const import (
     PERCENTAGE, UnitOfPower, UnitOfTemperature,
     CURRENCY_EURO, UnitOfElectricPotential, UnitOfElectricCurrent,
@@ -80,13 +81,13 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     sensors = [
         BatterySensor(coordinator, "SoC", "soc", PERCENTAGE, SensorDeviceClass.BATTERY),
         BatterySensor(coordinator, "Batterij Vermogen Totaal", "p_total", UnitOfPower.WATT, SensorDeviceClass.POWER),
-        BatterySensor(coordinator, "Netto P1 Totaal (Sim)", "sim_p_total", UnitOfPower.WATT, SensorDeviceClass.POWER),
-        BatterySensor(coordinator, "Inverter L1 Vermogen", "p1", UnitOfPower.WATT, SensorDeviceClass.POWER),
-        BatterySensor(coordinator, "Inverter L2 Vermogen", "p2", UnitOfPower.WATT, SensorDeviceClass.POWER),
-        BatterySensor(coordinator, "Inverter L3 Vermogen", "p3", UnitOfPower.WATT, SensorDeviceClass.POWER),
+        BatterySensor(coordinator, "Netto P1 Totaal (Sim)", "sim_p_total", UnitOfPower.WATT, SensorDeviceClass.POWER, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "Inverter L1 Vermogen", "p1", UnitOfPower.WATT, SensorDeviceClass.POWER, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "Inverter L2 Vermogen", "p2", UnitOfPower.WATT, SensorDeviceClass.POWER, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "Inverter L3 Vermogen", "p3", UnitOfPower.WATT, SensorDeviceClass.POWER, entity_category=EntityCategory.DIAGNOSTIC),
         BatterySensor(coordinator, "State of Health", "soh", PERCENTAGE, None),
-        BatterySensor(coordinator, "Batterij Temperatuur", "t_bat", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
-        BatterySensor(coordinator, "Inverter Temperatuur", "t_inv_avg", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
+        BatterySensor(coordinator, "Batterij Temperatuur", "t_bat", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "Inverter Temperatuur", "t_inv_avg", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, entity_category=EntityCategory.DIAGNOSTIC),
         BatteryTextSensor(coordinator, "Tijd tot Leeg", "time_to_empty", "mdi:battery-clock"),
         BatteryTextSensor(coordinator, "Tijd tot Vol", "time_to_full", "mdi:battery-arrow-up-clock"),
         BatterySensor(coordinator, "Besparing Totaal", "savings", CURRENCY_EURO, SensorDeviceClass.MONETARY),
@@ -118,18 +119,21 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         BatterySensor(coordinator, "Energie Geladen Net", "energy_charged_grid_kwh", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, enabled=False),
         BatterySensor(coordinator, "Energie Ontladen Zelfverbruik", "energy_discharged_self_kwh", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, enabled=False),
         BatterySensor(coordinator, "Energie Ontladen Verkocht", "energy_discharged_sold_kwh", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, enabled=False),
-        # Per-fase en DC-bus waarden (energy-topology-card), sinds 5.1.0
-        BatterySensor(coordinator, "Netto P1 L1 (Sim)", "sim_p1", UnitOfPower.WATT, SensorDeviceClass.POWER),
-        BatterySensor(coordinator, "Netto P1 L2 (Sim)", "sim_p2", UnitOfPower.WATT, SensorDeviceClass.POWER),
-        BatterySensor(coordinator, "Netto P1 L3 (Sim)", "sim_p3", UnitOfPower.WATT, SensorDeviceClass.POWER),
-        BatterySensor(coordinator, "DC Spanning", "v_dc", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE),
-        BatterySensor(coordinator, "DC Stroom", "i_dc", UnitOfElectricCurrent.AMPERE, SensorDeviceClass.CURRENT),
-        BatterySensor(coordinator, "Inverter L1 Temperatuur", "t_inv1", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
-        BatterySensor(coordinator, "Inverter L2 Temperatuur", "t_inv2", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
-        BatterySensor(coordinator, "Inverter L3 Temperatuur", "t_inv3", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
-        BatteryInverterStatusSensor(coordinator, "L1", "inv_l1_stat"),
-        BatteryInverterStatusSensor(coordinator, "L2", "inv_l2_stat"),
-        BatteryInverterStatusSensor(coordinator, "L3", "inv_l3_stat"),
+        # Per-fase en DC-bus waarden (energy-topology-card), sinds 5.1.0.
+        # Technisch/installateursdetail -> diagnostic, net als bij een
+        # commercieel systeem (per-string/per-fase data zit onder "Details",
+        # niet op het hoofdscherm).
+        BatterySensor(coordinator, "Netto P1 L1 (Sim)", "sim_p1", UnitOfPower.WATT, SensorDeviceClass.POWER, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "Netto P1 L2 (Sim)", "sim_p2", UnitOfPower.WATT, SensorDeviceClass.POWER, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "Netto P1 L3 (Sim)", "sim_p3", UnitOfPower.WATT, SensorDeviceClass.POWER, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "DC Spanning", "v_dc", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "DC Stroom", "i_dc", UnitOfElectricCurrent.AMPERE, SensorDeviceClass.CURRENT, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "Inverter L1 Temperatuur", "t_inv1", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "Inverter L2 Temperatuur", "t_inv2", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, entity_category=EntityCategory.DIAGNOSTIC),
+        BatterySensor(coordinator, "Inverter L3 Temperatuur", "t_inv3", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, entity_category=EntityCategory.DIAGNOSTIC),
+        BatteryInverterStatusSensor(coordinator, "L1", "inv_l1_stat", entity_category=EntityCategory.DIAGNOSTIC),
+        BatteryInverterStatusSensor(coordinator, "L2", "inv_l2_stat", entity_category=EntityCategory.DIAGNOSTIC),
+        BatteryInverterStatusSensor(coordinator, "L3", "inv_l3_stat", entity_category=EntityCategory.DIAGNOSTIC),
     ]
 
     async_add_entities(sensors)
@@ -1668,12 +1672,13 @@ class BatteryCoordinator:
                 pass
 
 class BatterySensor(SensorEntity):
-    def __init__(self, coordinator, name_suffix, data_key, unit, device_class, enabled: bool = True):
+    def __init__(self, coordinator, name_suffix, data_key, unit, device_class, enabled: bool = True, entity_category: EntityCategory | None = None):
         self._coordinator = coordinator
         self._attr_name = f"BatteryLabs {name_suffix}"
         self._data_key = data_key
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
+        self._attr_entity_category = entity_category
         is_counter = data_key in (
             "energy_in", "energy_out", "batterij_verwarming_energie_kwh",
             "energy_charged_solar_kwh", "energy_charged_grid_kwh",
@@ -1805,7 +1810,7 @@ class BatteryStatusSensor(SensorEntity):
 
 
 class BatteryInverterStatusSensor(SensorEntity):
-    def __init__(self, coordinator, phase, data_key, enabled: bool = True):
+    def __init__(self, coordinator, phase, data_key, enabled: bool = True, entity_category: EntityCategory | None = None):
         self._coordinator = coordinator
         self._attr_name = f"BatteryLabs Inverter {phase} Status"
         self._attr_unique_id = f"bl_stat_{phase}_{coordinator._entry_id}"
@@ -1813,6 +1818,7 @@ class BatteryInverterStatusSensor(SensorEntity):
         self._phase_idx = int(phase[1]) - 1
         self._attr_should_poll = False
         self._attr_entity_registry_enabled_default = enabled
+        self._attr_entity_category = entity_category
 
     async def async_added_to_hass(self):
         self._coordinator.register_listener(self._on_update)
