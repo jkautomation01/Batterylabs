@@ -121,6 +121,14 @@ SELF_CONSUME_RESERVE_MARGIN_PCT = 2.0
 SELL_RESERVE_MIN_SOC_MARGIN_PCT = 10.0
 
 # ---------------------------------------------------------------------------
+# EV / auto-opladen
+# ---------------------------------------------------------------------------
+# Verwacht laadvermogen tijdens een door Tesla Smart Charging geselecteerd
+# uur, gebruikt om dat uur uit house_load_kwh te halen (zie _build_plan_dp).
+# 0 = forecast-nudge uitgeschakeld (standaard, geen EV geconfigureerd).
+EV_MAX_CHARGE_POWER_KW_DEFAULT = 0.0
+
+# ---------------------------------------------------------------------------
 # Voortgangsstatus labels
 # ---------------------------------------------------------------------------
 PROFILE_STATUS_LEARNING = "Leren"

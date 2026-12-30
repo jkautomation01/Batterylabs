@@ -34,6 +34,11 @@ SELF_CONSUME) en een soc_floor/soc_ceiling-band. De live regelaar
 (BatteryCoordinator.handle_p1_update) voert dit per stap uit in plaats van
 zelf een los goedkoop/duur-blok te zoeken -- target_mode is dus de enige
 plek waar die classificatie gebeurt.
+
+Kosten per stap: wat per saldo van het net komt kost de inkoopprijs, wat het
+net op gaat levert de terugleverprijs van die stap op. Stroom die aan het eind
+van de horizon over is, telt voor de laagste inkoopprijs uit de horizon --
+anders zou de planner die voor elk bedrag boven nul verkopen.
 """
 from __future__ import annotations
 
@@ -73,15 +78,22 @@ def _states(lo: float, hi: float, step: float) -> list:
     return [lo + i * step for i in range(n)]
 
 
-def _snap(value: float, lo: float, step: float, n: int) -> int:
-    idx = round((value - lo) / step)
-    return max(0, min(n - 1, idx))
+def _value_at(row: list, soc: float, lo: float, step: float) -> float:
+    """Toekomstige kosten bij een SoC tussen twee niveaus in. Afronden op het
+    dichtstbijzijnde niveau zou een kleine ontlading (minder dan een half
+    niveau per kwartier) gratis maken. Buiten de grenzen loopt de lijn door,
+    zodat stroom boven max_soc niet als waardeloos wordt weggedaan."""
+    if len(row) == 1:
+        return row[0]
+    pos = (soc - lo) / step
+    i = max(0, min(int(pos), len(row) - 2))
+    return row[i] + (row[i + 1] - row[i]) * (pos - i)
 
 
 def solve(
     prices_eur, house_load_kwh, sustainability, start_soc, cap_kwh, eta,
     max_power_kw, min_soc, max_soc, wear_coeff_eur=0.0, pv_surplus_kwh=None,
-    feed_in_price_eur=0.0, sustainability_weight=0.0, soc_step=1.0, action_step_kw=1.0,
+    feed_in_eur=None, sustainability_weight=0.0, soc_step=1.0, action_step_kw=1.0,
     step_hours=1.0,
 ):
     """
@@ -99,6 +111,9 @@ def solve(
     step_hours: duur van 1 stap in prices_eur, in klokuren (1.0 = uurprijzen,
     0.25 = kwartierprijzen).
 
+    feed_in_eur: terugleverprijs per stap, even lang als prices_eur (None =
+    teruglevering levert niets op).
+
     Retourneert (planning, verwachte_totale_kosten_eur).
     """
     t_start = time.monotonic()
@@ -114,96 +129,76 @@ def solve(
         for i in range(int(-max_power_kw / action_step_kw), int(max_power_kw / action_step_kw) + 1)
     ]
 
-    value = [[INF] * n_soc for _ in range(n_hours + 1)]
-    policy = [[0.0] * n_soc for _ in range(n_hours)]
-    for si in range(n_soc):
-        value[n_hours][si] = 0.0
-
+    feed_in = feed_in_eur or [0.0] * n_hours
+    surplus = pv_surplus_kwh or [0.0] * n_hours
     max_sust = max(sustainability) if sustainability and max(sustainability) > 0 else 1.0
 
-    for h in range(n_hours - 1, -1, -1):
-        price = prices_eur[h]
-        load_kwh = house_load_kwh[h] if h < len(house_load_kwh) else 0.3 * step_hours
+    def net_cost(h, action_kwh, price):
+        """(kosten, kWh per saldo van het net) van deze actie in stap h."""
+        grid_kwh = house_load_kwh[h] - surplus[h] + (action_kwh / eta if action_kwh > 0 else action_kwh * eta)
+        return grid_kwh * (price if grid_kwh > 0 else feed_in[h]), grid_kwh
+
+    def step_soc(soc, action_kwh):
+        return soc + (action_kwh * eta if action_kwh > 0 else action_kwh / eta) / cap_kwh * 100
+
+    def best(h, soc):
+        """Goedkoopste actie in stap h vanaf deze SoC: (kosten, actie)."""
         sust = (sustainability[h] / max_sust) if h < len(sustainability) else 0.0
-        surplus_kwh = pv_surplus_kwh[h] if pv_surplus_kwh and h < len(pv_surplus_kwh) else 0.0
-        effective_price = price * (1.0 - sustainability_weight * sust)
+        price = prices_eur[h] * (1.0 - sustainability_weight * sust)
+        # Naast de vaste vermogensstappen ook precies het eigen huis dekken.
+        cover = min(max(0.0, house_load_kwh[h] - surplus[h]) / eta, max_power_kw * step_hours)
+        found = (INF, 0.0)
+        for action_kwh in [kw * step_hours for kw in actions_kw] + [-cover]:
+            new_soc = step_soc(soc, action_kwh)
+            if (action_kwh < 0 and new_soc < min_soc - 1e-6) or (action_kwh > 0 and new_soc > max_soc + 1e-6):
+                continue
+            total = net_cost(h, action_kwh, price)[0] + _value_at(value[h + 1], new_soc, min_soc, soc_step)
+            if action_kwh < 0:
+                total += wear_coeff_eur * (abs(action_kwh) / cap_kwh) ** 2
+            if total < found[0]:
+                found = (total, action_kwh)
+        return found
 
+    left_eur = max(0.0, min(prices_eur))
+    value = [[0.0] * n_soc for _ in range(n_hours)]
+    value.append([-(soc - min_soc) / 100 * cap_kwh * left_eur for soc in soc_states])
+    policy = [[0.0] * n_soc for _ in range(n_hours)]
+    for h in range(n_hours - 1, -1, -1):
         for si, soc in enumerate(soc_states):
-            best_cost = INF
-            best_action = 0.0
-            for action_kw in actions_kw:
-                action_kwh = action_kw * step_hours
-
-                if action_kwh > 0:
-                    new_soc = soc + (action_kwh * eta / cap_kwh) * 100
-                    grid_extra = action_kwh / eta
-                else:
-                    new_soc = soc + (action_kwh / eta / cap_kwh) * 100
-                    grid_extra = action_kwh * eta
-
-                if new_soc < min_soc - 1e-6 or new_soc > max_soc + 1e-6:
-                    continue
-
-                new_si = _snap(new_soc, min_soc, soc_step, n_soc)
-
-                house_net_kwh = load_kwh + grid_extra
-                unabsorbed_surplus = max(0.0, surplus_kwh - max(0.0, action_kwh))
-                step_cost = house_net_kwh * effective_price
-                step_cost += unabsorbed_surplus * max(0.0, effective_price - feed_in_price_eur)
-                if action_kwh < 0:
-                    dod_fraction = abs(action_kwh) / cap_kwh
-                    step_cost += wear_coeff_eur * dod_fraction ** 2
-
-                future_cost = value[h + 1][new_si]
-                if future_cost == INF:
-                    continue
-                total = step_cost + future_cost
-                if total < best_cost:
-                    best_cost = total
-                    best_action = action_kwh
-
-            value[h][si] = best_cost
-            policy[h][si] = best_action
+            value[h][si], policy[h][si] = best(h, soc)
 
     soc = start_soc
     total_cost = 0.0
     results = []
 
     for h in range(n_hours):
-        si = _snap(soc, min_soc, soc_step, n_soc)
-        action_kwh = policy[h][si]
+        _, action_kwh = best(h, soc)
         soc_before = soc
-
         price = prices_eur[h]
-        load_kwh = house_load_kwh[h] if h < len(house_load_kwh) else 0.3 * step_hours
         sust = sustainability[h] if h < len(sustainability) else 0.0
-
-        if action_kwh > 0:
-            new_soc = soc + (action_kwh * eta / cap_kwh) * 100
-            grid_extra = action_kwh / eta
-        else:
-            new_soc = soc + (action_kwh / eta / cap_kwh) * 100
-            grid_extra = action_kwh * eta
-        new_soc = max(min_soc, min(max_soc, new_soc))
-
-        total_cost += (load_kwh + grid_extra) * price
-        surplus_kwh_fwd = pv_surplus_kwh[h] if pv_surplus_kwh and h < len(pv_surplus_kwh) else 0.0
-        unabsorbed_fwd = max(0.0, surplus_kwh_fwd - max(0.0, action_kwh))
-        total_cost += unabsorbed_fwd * max(0.0, price - feed_in_price_eur)
+        new_soc = step_soc(soc, action_kwh)
+        cost, grid_kwh = net_cost(h, action_kwh, price)
+        total_cost += cost
         soc = new_soc
 
         if action_kwh > ACTION_DEADBAND_KWH:
             target_mode = MODE_CHARGE_GRID
-        elif action_kwh < -ACTION_DEADBAND_KWH:
-            target_mode = (
-                MODE_DISCHARGE_SELL if abs(action_kwh) > load_kwh + ACTION_DEADBAND_KWH
-                else MODE_SELF_CONSUME
-            )
+        elif action_kwh < 0:
+            target_mode = MODE_DISCHARGE_SELL if grid_kwh < -ACTION_DEADBAND_KWH else MODE_SELF_CONSUME
         else:
             target_mode = MODE_IDLE
 
         soc_margin = soc_step / 2.0
         soc_floor = max(min_soc, min(soc_before, new_soc) - soc_margin)
+        if target_mode == MODE_SELF_CONSUME:
+            # Vraagt het huis meer dan voorspeld, dan mag de batterij door tot de
+            # SoC waarop het plan de stroom liever voor een duurder uur bewaart.
+            for si in range(n_soc - 1, -1, -1):
+                if soc_states[si] > soc_floor:
+                    continue
+                if policy[h][si] >= 0:
+                    break
+                soc_floor = soc_states[si]
         soc_ceiling = min(max_soc, max(soc_before, new_soc) + soc_margin)
 
         results.append(DPResult(

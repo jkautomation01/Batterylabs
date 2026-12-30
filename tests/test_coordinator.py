@@ -347,5 +347,134 @@ class TestAutoDischargeSellFloor(unittest.TestCase):
         self.assertTrue(c.data["verkoop_actief"])
 
 
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestSelfConsumeInputsEvExclusion(unittest.TestCase):
+    """De batterij mag nooit leegtrekken om de auto te laden -- de auto's
+    laadvermogen wordt uit de eigenverbruik-input gehaald voordat die naar
+    _dispatch_self_consume gaat."""
+
+    def test_excludes_ev_power_proportionally(self):
+        config = _base_config()
+        config["ev_charging_power_sensor"] = "sensor.ev_power"
+        hass = FakeHass()
+        hass.states.set("sensor.ev_power", "1.5")  # 1500W, kW-eenheid net als P1
+        c = _make_coordinator(hass, config)
+
+        phases, real = c._self_consume_inputs([1000.0, 1000.0, 0.0], 2000.0)
+
+        self.assertAlmostEqual(real, 500.0)
+        self.assertAlmostEqual(phases[0], 250.0)
+        self.assertAlmostEqual(phases[1], 250.0)
+        self.assertEqual(phases[2], 0.0)
+
+    def test_unconfigured_sensor_is_unchanged(self):
+        c = _make_coordinator(FakeHass())  # geen ev_charging_power_sensor in config
+        phases, real = c._self_consume_inputs([1000.0, 500.0], 1500.0)
+        self.assertEqual(phases, [1000.0, 500.0])
+        self.assertEqual(real, 1500.0)
+
+    def test_ev_not_charging_is_unchanged(self):
+        config = _base_config()
+        config["ev_charging_power_sensor"] = "sensor.ev_power"
+        hass = FakeHass()
+        hass.states.set("sensor.ev_power", "0")
+        c = _make_coordinator(hass, config)
+
+        phases, real = c._self_consume_inputs([1000.0, 500.0], 1500.0)
+        self.assertEqual(phases, [1000.0, 500.0])
+        self.assertEqual(real, 1500.0)
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestEvPlannedChargeHours(unittest.TestCase):
+    def test_only_selected_slots_returned(self):
+        hass = FakeHass()
+        hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+        other_hour = hour + timedelta(hours=3)
+        hass.states.set("sensor.laadplan", "Gepland", attributes={
+            "laadplan": [
+                {"tijdstip_iso": hour.isoformat(), "geselecteerd": True},
+                {"tijdstip_iso": other_hour.isoformat(), "geselecteerd": False},
+            ]
+        })
+        c = _make_coordinator(hass)
+
+        hours = c._ev_planned_charge_hours("sensor.laadplan")
+
+        self.assertIn(hour, hours)
+        self.assertNotIn(other_hour, hours)
+
+    def test_empty_when_no_entity_configured(self):
+        c = _make_coordinator(FakeHass())
+        self.assertEqual(c._ev_planned_charge_hours(""), set())
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestApplyEvExclusionW(unittest.TestCase):
+    def test_reduces_when_hour_matches(self):
+        c = _make_coordinator(FakeHass())
+        hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+        result = c._apply_ev_exclusion_w(2000.0, hour, {hour}, ev_max_charge_kw=1.5)
+        self.assertAlmostEqual(result, 500.0)
+
+    def test_passthrough_when_kw_zero(self):
+        c = _make_coordinator(FakeHass())
+        hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+        result = c._apply_ev_exclusion_w(2000.0, hour, {hour}, ev_max_charge_kw=0.0)
+        self.assertEqual(result, 2000.0)
+
+    def test_passthrough_when_hour_not_planned(self):
+        c = _make_coordinator(FakeHass())
+        hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+        other_hour = hour + timedelta(hours=1)
+        result = c._apply_ev_exclusion_w(2000.0, hour, {other_hour}, ev_max_charge_kw=1.5)
+        self.assertEqual(result, 2000.0)
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestEvChargingExcludedFromSelfConsume(unittest.TestCase):
+    """Integratietest via handle_p1_update: met een geconfigureerde EV-sensor
+    trekt de batterij niet leeg om de auto te laden."""
+
+    def test_battery_ignores_ev_share_of_import(self):
+        import asyncio
+
+        config = _base_config()
+        config["ev_charging_power_sensor"] = "sensor.ev_power"
+        hass = FakeHass()
+        hass.states.set("sensor.l1_import", "2.0")  # 2000W, grotendeels de auto
+        hass.states.set("sensor.l1_export", "0")
+        for i in (2, 3):
+            hass.states.set(f"sensor.l{i}_import", "0")
+            hass.states.set(f"sensor.l{i}_export", "0")
+        hass.states.set("sensor.ev_power", "1.8")  # 1800W daarvan is de auto
+        c = _make_coordinator(hass, config)
+        c.data["mode"] = sensor_mod.MODE_SELF_CONSUME_ONLY
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        # Alleen het overige huisverbruik (~200W), niet de volle 2000W.
+        self.assertLess(c.data["p1"], 0.0)
+        self.assertGreater(c.data["p1"], -400.0)
+
+    def test_without_ev_sensor_full_import_is_covered(self):
+        import asyncio
+
+        hass = FakeHass()
+        hass.states.set("sensor.l1_import", "2.0")
+        hass.states.set("sensor.l1_export", "0")
+        for i in (2, 3):
+            hass.states.set(f"sensor.l{i}_import", "0")
+            hass.states.set(f"sensor.l{i}_export", "0")
+        c = _make_coordinator(hass)  # geen ev_charging_power_sensor
+        c.data["mode"] = sensor_mod.MODE_SELF_CONSUME_ONLY
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertLessEqual(c.data["p1"], -1500.0)
+
+
 if __name__ == "__main__":
     unittest.main()

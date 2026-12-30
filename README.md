@@ -56,6 +56,7 @@ Configuration is done **entirely through the UI** — no YAML required.
    - **Hardware** — select battery model, module count, inverter model, minimum SoC (system cost is optional, defaults to 0 = no ROI calculation)
    - **Energy** — optional price sensor (used automatically if it has an hourly forecast), fixed price, and feed-in tariff
    - **Solar** — optional `forecast.solar` sensor; leave empty if you have no panels
+   - **Electric vehicle** — optional: a sensor reporting the car's live charging power, so the battery never discharges to cover EV charging (it just lets that draw through from the grid); if you also use the "Tesla Smart Charging" HACS integration, point at its Laadplan sensor too so the day-ahead plan doesn't pre-charge the battery for load it would never actually serve. Leave both empty if not applicable.
 
 All settings can be changed afterwards via **Settings → Devices & Services → BatteryLabs 3-Phase → Configure**, which opens a menu with each section editable independently.
 

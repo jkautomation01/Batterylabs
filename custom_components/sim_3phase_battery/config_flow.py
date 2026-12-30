@@ -22,7 +22,8 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    DOMAIN, FEED_IN_TARIFF_DEFAULT_EUR, FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT,
+    DOMAIN, EV_MAX_CHARGE_POWER_KW_DEFAULT, FEED_IN_TARIFF_DEFAULT_EUR,
+    FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT,
     FEED_IN_MODE_FIXED, FEED_IN_MODE_SENSOR, FEED_IN_MODE_ZONNEBONUS,
     MARKET_PRICE_MARKUP_DEFAULT_EUR, VAT_PCT_DEFAULT,
 )
@@ -127,6 +128,20 @@ def _schema_zon(defaults: dict) -> vol.Schema:
     })
 
 
+def _schema_ev(defaults: dict) -> vol.Schema:
+    """Optioneel: EV-laadvermogen (realtime) en laadplan-sensor (forecast),
+    zodat de batterij nooit leegtrekt om de auto op te laden."""
+    return vol.Schema({
+        vol.Optional("ev_charging_power_sensor", default=defaults.get("ev_charging_power_sensor") or None): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")),
+        vol.Optional("ev_charge_plan_sensor", default=defaults.get("ev_charge_plan_sensor") or None): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")),
+        vol.Optional("ev_max_charge_power_kw", default=float(defaults.get("ev_max_charge_power_kw", EV_MAX_CHARGE_POWER_KW_DEFAULT))): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=0.0, max=22.0, step=0.5, unit_of_measurement="kW", mode=selector.NumberSelectorMode.BOX)
+        ),
+    })
+
+
 def _schema_reset(defaults: dict) -> vol.Schema:
     """Bevestiging reset leerprofiel."""
     return vol.Schema({
@@ -161,6 +176,9 @@ def _process_collected(data: dict) -> dict:
     processed.setdefault("temp_sensor", "")
     processed.setdefault("zonneplan_sensor", "")
     processed.setdefault("feed_in_tariff_sensor", "")
+    processed.setdefault("ev_charging_power_sensor", "")
+    processed.setdefault("ev_charge_plan_sensor", "")
+    processed["ev_max_charge_power_kw"] = float(data.get("ev_max_charge_power_kw", EV_MAX_CHARGE_POWER_KW_DEFAULT))
 
     solar_sensor = processed.get("solar_forecast_sensor") or ""
     processed["solar_forecast_sensor"] = solar_sensor
@@ -216,11 +234,21 @@ class BatteryLabsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_zon(self, user_input=None):
         if user_input is not None:
             self._data.update(user_input)
-            return self._create_entry()
+            return await self.async_step_ev()
         return self.async_show_form(
             step_id="zon",
             data_schema=_schema_zon(self._data),
             description_placeholders={"info": "Heb je zonnepanelen? Wijs de forecast.solar sensor aan met de verwachte dagproductie. Laat leeg als je geen PV hebt."},
+        )
+
+    async def async_step_ev(self, user_input=None):
+        if user_input is not None:
+            self._data.update(user_input)
+            return self._create_entry()
+        return self.async_show_form(
+            step_id="ev",
+            data_schema=_schema_ev(self._data),
+            description_placeholders={"info": "Heb je een elektrische auto op dezelfde meter? Wijs het laadvermogen aan zodat de batterij nooit leegtrekt om 'm op te laden. Gebruik je ook Tesla Smart Charging, wijs dan ook het Laadplan aan zodat het systeem daar vooraf rekening mee houdt. Laat alles leeg als dit niet van toepassing is."},
         )
 
     def _create_entry(self):
@@ -272,6 +300,7 @@ class BatteryLabsOptionsFlowHandler(config_entries.OptionsFlow):
                 "opt_hardware": "⚙️  Hardware",
                 "opt_energie":  "💶  Energie & prijs",
                 "opt_zon":      "☀️  Zonnepanelen",
+                "opt_ev":       "🚗  Elektrische auto",
                 "opt_reset":    "🔄  Reset leerprofiel",
             },
         )
@@ -330,6 +359,20 @@ class BatteryLabsOptionsFlowHandler(config_entries.OptionsFlow):
             step_id="opt_zon",
             data_schema=_schema_zon(self._data),
             description_placeholders={"info": "Wijs de forecast.solar sensor aan, of laat leeg om PV uit te schakelen."},
+        )
+
+    # ------------------------------------------------------------------
+    # Sectie: Elektrische auto
+    # ------------------------------------------------------------------
+
+    async def async_step_opt_ev(self, user_input=None):
+        if user_input is not None:
+            self._data.update(user_input)
+            return await self._save()
+        return self.async_show_form(
+            step_id="opt_ev",
+            data_schema=_schema_ev(self._data),
+            description_placeholders={"info": "Wijs het laadvermogen van de auto aan zodat de batterij nooit leegtrekt om 'm op te laden. Optioneel ook het Tesla Smart Charging Laadplan voor de dagvooruitblik."},
         )
 
     # ------------------------------------------------------------------
