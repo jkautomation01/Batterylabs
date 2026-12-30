@@ -81,7 +81,9 @@ SOLAR_GAUSS_SIGMA = 3.0
 DC_VOLTAGE_MIN = 44.5
 POWER_ACTIVE_THRESHOLD_W = 5.0
 SOLAR_SURPLUS_PHASE_THRESHOLD_W = 10.0
-CHARGE_RAMP_W_PER_S = 300.0
+# Een echte hybride omvormer reageert al binnen een paar AC-cycli; dit getal
+# dient vooral om P1-ruis niet 1-op-1 door te laten, niet om hardware na te bootsen.
+CHARGE_RAMP_W_PER_S = 4000.0
 INV_THERMAL_RESISTANCE = 110.0
 
 # Vloer-verhoger bovenop min_soc, gebruikt door de DP-/greedy-planner (niet

@@ -95,9 +95,10 @@ class TestRampAntiFlapper(unittest.TestCase):
         c = _make_coordinator(FakeHass())
         dt = 1.0
         max_step = sensor_mod.CHARGE_RAMP_W_PER_S * dt
-        first = c._ramp_discharge(0, 5000.0, dt)
+        target = max_step * 3  # ver boven 2 stappen, zodat de rampbegrenzing bindend blijft
+        first = c._ramp_discharge(0, target, dt)
         self.assertAlmostEqual(first, max_step)
-        second = c._ramp_discharge(0, 5000.0, dt)
+        second = c._ramp_discharge(0, target, dt)
         self.assertAlmostEqual(second, max_step * 2)
 
     def test_charge_and_discharge_ramps_are_independent(self):
