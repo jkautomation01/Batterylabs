@@ -756,7 +756,11 @@ class BatteryCoordinator:
         zou toestaan."""
         if not plan_entity:
             return set()
-        slots = self._safe_attribute(plan_entity, "laadplan", []) or []
+        # "doorlaadvenster": uren waarin de auto boven zijn doelpercentage doorlaadt.
+        slots = [
+            slot for key in ("laadplan", "doorlaadvenster")
+            for slot in self._safe_attribute(plan_entity, key, []) or []
+        ]
         hours = set()
         for slot in slots:
             if not slot.get("geselecteerd"):
@@ -770,7 +774,7 @@ class BatteryCoordinator:
                 continue
         return hours
 
-    def _apply_ev_exclusion_w(self, net_w: float, step_dt, ev_slot_hours: set, ev_max_charge_kw: float) -> float:
+    def _apply_ev_exclusion_w(self, net_w: float, step_dt, ev_slot_hours: set, ev_max_charge_kw: float, base_w: float) -> float:
         # shortcut: matcht per heel uur, niet op de exacte slot-resolutie --
         # prima voor deze forecast-nudge, geen veiligheidsmechanisme (dat is
         # _self_consume_inputs(), die reageert op het actuele laadvermogen).
@@ -778,7 +782,9 @@ class BatteryCoordinator:
             return net_w
         if step_dt.replace(minute=0, second=0, microsecond=0) not in ev_slot_hours:
             return net_w
-        return max(0.0, net_w - ev_max_charge_kw * 1000)
+        # Oude profieluren kunnen de auto nog bevatten, nieuwe niet meer: trek hem
+        # eraf tot hooguit het gewone verbruik, nooit het huis zelf.
+        return min(net_w, max(base_w, net_w - ev_max_charge_kw * 1000))
 
     async def _build_plan_dp(self, now_local, price_forecast, profile_weight=1.0):
         if self._dp_building:
@@ -822,14 +828,13 @@ class BatteryCoordinator:
             profiel_w = self._profile[weekday][hour] * 1000
             if profiel_w < 1.0:
                 profiel_w = conservative_w * 1.2 if 7 <= hour < 22 else conservative_w * 0.6
-            mixed_w = profile_weight * profiel_w + (1 - profile_weight) * (
-                conservative_w * 1.2 if 7 <= hour < 22 else conservative_w * 0.6
-            )
+            base_w = conservative_w * 1.2 if 7 <= hour < 22 else conservative_w * 0.6
+            mixed_w = profile_weight * profiel_w + (1 - profile_weight) * base_w
             pv_w = forecast_learning.apply_pv_correction(self._forecast_learning, hour, pv_hourly[hour] if hour < len(pv_hourly) else 0.0)
             mixed_w = forecast_learning.apply_load_correction(self._forecast_learning, hour, mixed_w)
             net_w = max(0.0, mixed_w - pv_w)
             step_dt = entry["hour"].astimezone() if hasattr(entry.get("hour"), "astimezone") else None
-            net_w = self._apply_ev_exclusion_w(net_w, step_dt, ev_slot_hours, ev_max_charge_kw)
+            net_w = self._apply_ev_exclusion_w(net_w, step_dt, ev_slot_hours, ev_max_charge_kw, base_w)
             house_load_kwh.append((net_w / 1000.0) * step_hours)
             pv_surplus_kwh.append((max(0.0, pv_w - mixed_w) / 1000.0) * step_hours)
             sustainability.append(entry.get("sustainability", 0))
@@ -960,18 +965,24 @@ class BatteryCoordinator:
 
     def _dispatch_solar_charge(self, i: int, p_phase: float, house_has_solar_surplus: bool,
                                 soc: float, charge_ceiling: float, max_charge_w: float,
-                                inv_max_per_phase: float, dt: float):
+                                inv_max_per_phase: float, dt: float, budget_w: float):
         """Zon-overschot-laden voor fase i -- heeft in elke modus die 'm
         aanroept (auto/self_consume_only/discharge_only) altijd voorrang,
         maar alleen als het huis als geheel exporteert (anders is een enkele
-        exporterende fase bij fase-onbalans geen PV-overschot). Retourneert
-        het geladen vermogen (W), of None als deze regel niet van toepassing is."""
+        exporterende fase bij fase-onbalans geen PV-overschot).
+        budget_w is het resterende huis-brede overschot (|p_net_real| bij
+        fase-onbalans begrensd dit tot wat er écht over is -- zonder dit zou
+        een fase die lokaal veel exporteert terwijl een andere fase evenveel
+        importeert, meer laden dan het huis per saldo exporteert, met het
+        verschil stilletjes van het net getrokken.
+        Retourneert (geladen vermogen, nieuw resterend budget), of
+        (None, budget_w) als deze regel niet van toepassing is."""
         if not (house_has_solar_surplus and p_phase < -SOLAR_SURPLUS_PHASE_THRESHOLD_W and soc < charge_ceiling):
-            return None
-        target = min(abs(p_phase), inv_max_per_phase, max_charge_w / 3)
+            return None, budget_w
+        target = min(abs(p_phase), inv_max_per_phase, max_charge_w / 3, budget_w)
         charged = self._ramp_charge(i, target, dt)
         self._discharge_ramp_w[i] = 0.0
-        return charged
+        return charged, max(0.0, budget_w - charged)
 
     def _finish_cycle_flags(self, soc: float, soc_charge_max: float,
                              ps_active_this_cycle: bool, sell_active: bool) -> None:
@@ -1158,6 +1169,7 @@ class BatteryCoordinator:
             # ontladen tot de verkoop-vloer. Geen netladen, geen DP-plan.
             charge_ceiling = SOC_CHARGE_MAX - (1.0 if self._soc_full_hold else 0.0)
             house_has_solar_surplus = p_net_real < -SOLAR_SURPLUS_PHASE_THRESHOLD_W
+            solar_budget_w = abs(p_net_real) if house_has_solar_surplus else 0.0
 
             if mode == MODE_SELF_CONSUME_ONLY:
                 discharge_floor = min_soc + SELF_CONSUME_RESERVE_MARGIN_PCT
@@ -1173,9 +1185,9 @@ class BatteryCoordinator:
             for i in range(3):
                 p_phase = p_net_phases[i]
 
-                charged = self._dispatch_solar_charge(
+                charged, solar_budget_w = self._dispatch_solar_charge(
                     i, p_phase, house_has_solar_surplus, soc, charge_ceiling,
-                    max_charge_w, inv_max_per_phase, dt,
+                    max_charge_w, inv_max_per_phase, dt, solar_budget_w,
                 )
                 if charged is not None:
                     p_bat_phases[i] = charged
@@ -1226,6 +1238,7 @@ class BatteryCoordinator:
             sell_floor = max(min_soc + SELL_RESERVE_MIN_SOC_MARGIN_PCT, sell_reserve_soc)
 
             house_has_solar_surplus = p_net_real < -SOLAR_SURPLUS_PHASE_THRESHOLD_W
+            solar_budget_w = abs(p_net_real) if house_has_solar_surplus else 0.0
 
             # Hoofdzekering-bescherming: per fase mag huislast + batterijlading
             # nooit boven dit vermogen komen (fuse_ampere * 230V * veiligheidsmarge).
@@ -1253,9 +1266,9 @@ class BatteryCoordinator:
                 #    het DP-plan (opladen op gratis energie is nooit verkeerd),
                 #    maar alleen als het huis als geheel exporteert (anders is
                 #    een enkele exporterende fase bij fase-onbalans geen PV-overschot).
-                charged = self._dispatch_solar_charge(
+                charged, solar_budget_w = self._dispatch_solar_charge(
                     i, p_phase, house_has_solar_surplus, soc, charge_ceiling,
-                    max_charge_w, inv_max_per_phase, dt,
+                    max_charge_w, inv_max_per_phase, dt, solar_budget_w,
                 )
                 if charged is not None:
                     p_bat_phases[i] = charged
@@ -1587,7 +1600,9 @@ class BatteryCoordinator:
         self.data["pv_forecast_today_kwh"] = round(sum(self.data["_pv_hourly"]) / 1000, 3)
 
         p_bat_contribution = max(0.0, -self.data["p_total"])
-        p_gross_consumption_kw = (sum(p_net_phases) + p_bat_contribution) / 1000
+        # Zonder de auto: die laadt van het net en hoort niet in het geleerde huisverbruik.
+        ev_kw = max(0.0, self._safe_state(self._config.get("ev_charging_power_sensor", "")))
+        p_gross_consumption_kw = max(0.0, (sum(p_net_phases) + p_bat_contribution) / 1000 - ev_kw)
         if p_gross_consumption_kw > 0:
             day = now_local.weekday()
             hour = now_local.hour

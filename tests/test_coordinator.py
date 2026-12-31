@@ -90,6 +90,40 @@ class TestDispatchSelfConsume(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestDispatchSolarCharge(unittest.TestCase):
+    def setUp(self):
+        self.c = _make_coordinator(FakeHass())
+
+    def test_phase_imbalance_is_capped_to_house_wide_surplus(self):
+        # Zon zit alleen op L3 (exporteert lokaal 451W), L1/L2 importeren voor
+        # eigen verbruik (46W + 111W) -- huis-breed is er maar 451-46-111=294W
+        # overschot. Zonder budget-deling zou L3 alleen al 451W laden en
+        # blijven L1/L2 gewoon importeren: per saldo meer laden dan er
+        # daadwerkelijk wordt teruggeleverd, met het verschil van het net.
+        p_net_phases = [46.0, 111.0, -451.0]
+        p_net_real = sum(p_net_phases)
+        house_has_solar_surplus = p_net_real < -10.0
+        budget_w = abs(p_net_real) if house_has_solar_surplus else 0.0
+        total_charged = 0.0
+        for i, p_phase in enumerate(p_net_phases):
+            charged, budget_w = self.c._dispatch_solar_charge(
+                i, p_phase, house_has_solar_surplus, soc=50.0, charge_ceiling=99.0,
+                max_charge_w=12000.0, inv_max_per_phase=4000.0, dt=1.0, budget_w=budget_w,
+            )
+            if charged is not None:
+                total_charged += charged
+        self.assertLessEqual(total_charged, abs(p_net_real) + 1e-6)
+
+    def test_not_applicable_returns_none_and_unchanged_budget(self):
+        charged, budget_w = self.c._dispatch_solar_charge(
+            0, p_phase=100.0, house_has_solar_surplus=True, soc=50.0, charge_ceiling=99.0,
+            max_charge_w=12000.0, inv_max_per_phase=4000.0, dt=1.0, budget_w=200.0,
+        )
+        self.assertIsNone(charged)
+        self.assertEqual(budget_w, 200.0)
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
 class TestRampAntiFlapper(unittest.TestCase):
     def test_discharge_ramp_limits_step_per_cycle(self):
         c = _make_coordinator(FakeHass())
@@ -415,20 +449,29 @@ class TestApplyEvExclusionW(unittest.TestCase):
     def test_reduces_when_hour_matches(self):
         c = _make_coordinator(FakeHass())
         hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
-        result = c._apply_ev_exclusion_w(2000.0, hour, {hour}, ev_max_charge_kw=1.5)
+        result = c._apply_ev_exclusion_w(2000.0, hour, {hour}, ev_max_charge_kw=1.5, base_w=300.0)
         self.assertAlmostEqual(result, 500.0)
+
+    def test_never_drops_below_base_load(self):
+        # Oud profieluur bevat de auto nog (2000W), maar het gewone huisverbruik
+        # (base_w) is hoger dan wat er overblijft na aftrek van de auto -- mag
+        # nooit onder base_w zakken, dat zou het huis zelf wegtrekken.
+        c = _make_coordinator(FakeHass())
+        hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+        result = c._apply_ev_exclusion_w(2000.0, hour, {hour}, ev_max_charge_kw=1.5, base_w=800.0)
+        self.assertAlmostEqual(result, 800.0)
 
     def test_passthrough_when_kw_zero(self):
         c = _make_coordinator(FakeHass())
         hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
-        result = c._apply_ev_exclusion_w(2000.0, hour, {hour}, ev_max_charge_kw=0.0)
+        result = c._apply_ev_exclusion_w(2000.0, hour, {hour}, ev_max_charge_kw=0.0, base_w=0.0)
         self.assertEqual(result, 2000.0)
 
     def test_passthrough_when_hour_not_planned(self):
         c = _make_coordinator(FakeHass())
         hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
         other_hour = hour + timedelta(hours=1)
-        result = c._apply_ev_exclusion_w(2000.0, hour, {other_hour}, ev_max_charge_kw=1.5)
+        result = c._apply_ev_exclusion_w(2000.0, hour, {other_hour}, ev_max_charge_kw=1.5, base_w=0.0)
         self.assertEqual(result, 2000.0)
 
 
