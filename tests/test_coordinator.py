@@ -669,5 +669,29 @@ class TestEvChargingExcludedFromSelfConsume(unittest.TestCase):
         self.assertLessEqual(c.data["p1"], -1500.0)
 
 
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestBatteryHeater(unittest.TestCase):
+    def test_heater_warms_battery_and_draws_from_battery_not_grid(self):
+        import asyncio
+
+        hass = FakeHass()
+        for i in (1, 2, 3):
+            hass.states.set(f"sensor.l{i}_import", "0")
+            hass.states.set(f"sensor.l{i}_export", "0")
+        c = _make_coordinator(hass)
+        c.data["mode"] = sensor_mod.MODE_HOLD
+        # Koude batterij ver onder het instelpunt (5.0) -> verwarming moet aanslaan.
+        c.data["t_bat"] = -5.0
+        c._t_bat_internal = -5.0
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertTrue(c.data["batterij_verwarming_actief"])
+        self.assertGreater(c.data["t_bat"], -5.0)  # zichtbaar opgewarmd
+        self.assertLess(c.data["p1"], 0.0)  # zichtbaar ontladen, niet "uit het niets"
+        self.assertEqual(c.data["p_net_real"], 0.0)  # niet óók als extra netimport geboekt
+
+
 if __name__ == "__main__":
     unittest.main()

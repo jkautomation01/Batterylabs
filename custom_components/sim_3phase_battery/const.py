@@ -38,11 +38,16 @@ FUSE_SAFETY_PCT_DEFAULT = 90.0
 GRID_VOLTAGE_V = 230.0
 
 # Batterijverwarming: houdt celtemperatuur boven de laadgrens in de winter.
-# Zit op een eigen huiscircuit (zoals een echt verwarmingselement), telt dus
-# als extra huisverbruik -- niet als ontlading van de batterij zelf.
+# Zit in direct contact met de cellen, dus ontlaadt de batterij zelf (telt
+# mee in SoC/vermogen/slijtage) i.p.v. los huisverbruik te zijn.
 BATTERY_HEATER_POWER_W = 100.0
 BATTERY_HEATER_SETPOINT_C = 5.0
 BATTERY_HEATER_HYSTERESIS_C = 2.0
+# Thermische koppeling van het verwarmingselement op de celtemperatuur, in
+# °C/W. Fors sterker dan de generieke 0.008 voor incidentele ontlaadverliezen
+# (die zich door het hele pakket moeten verspreiden) omdat dit element
+# rechtstreeks tegen de cellen zit.
+BATTERY_HEATER_THERMAL_GAIN_C_PER_W = 0.05
 
 # Spread-arbitrage: verschil tussen duurste en goedkoopste uur van de dag.
 # Onder de drempel is arbitrage de cyclus-slijtage niet waard -> vasthouden.

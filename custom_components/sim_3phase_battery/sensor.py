@@ -31,6 +31,7 @@ from .const import (
     DC_VOLTAGE_MIN, POWER_ACTIVE_THRESHOLD_W, SOLAR_SURPLUS_PHASE_THRESHOLD_W, INV_THERMAL_RESISTANCE,
     CHARGE_RAMP_W_PER_S, DP_RESERVE_FLOOR_SOC_DEFAULT, UPDATE_GAP_WARNING_THRESHOLD_S,
     BATTERY_HEATER_POWER_W, BATTERY_HEATER_SETPOINT_C, BATTERY_HEATER_HYSTERESIS_C,
+    BATTERY_HEATER_THERMAL_GAIN_C_PER_W,
     FUSE_AMPERE_DEFAULT, FUSE_SAFETY_PCT_DEFAULT, GRID_VOLTAGE_V,
     SOH_WARNING_THRESHOLD, TEMP_BAT_WARNING_HIGH, TEMP_BAT_CAUTION_LOW,
     MODE_AUTO, MODE_FORCE_CHARGE, MODE_SELF_CONSUME_ONLY, MODE_DISCHARGE_ONLY, MODE_HOLD, ALL_MODES,
@@ -786,11 +787,11 @@ class BatteryCoordinator:
         # eraf tot hooguit het gewone verbruik, nooit het huis zelf.
         return min(net_w, max(base_w, net_w - ev_max_charge_kw * 1000))
 
-    def _ev_overrides_charge_grid(self, target_mode: str, slot_start, ev_slot_hours: set, ev_max_charge_kw: float) -> bool:
+    def _ev_blocks_grid_charge(self, slot_start, ev_slot_hours: set, ev_max_charge_kw: float) -> bool:
         """True als de auto dit uur al zelf vanaf het net laadt (Tesla Smart
         Charging heeft het al ingepland) -- netladen voor de batterij is dan
         zinloos, ook al was het DP-optimaal op prijs."""
-        if target_mode != MODE_CHARGE_GRID or ev_max_charge_kw <= 0 or not hasattr(slot_start, "astimezone"):
+        if ev_max_charge_kw <= 0 or not hasattr(slot_start, "astimezone"):
             return False
         return slot_start.astimezone().replace(minute=0, second=0, microsecond=0) in ev_slot_hours
 
@@ -896,6 +897,12 @@ class BatteryCoordinator:
                 feed_in_eur=dp_feed_in_eur,
                 sustainability_weight=0.05,
                 step_hours=step_hours,
+                # Vooraf meegeven, niet achteraf schrappen: anders rekenen target_soc en
+                # de rest van het plan door alsof er wel geladen is.
+                no_grid_charge=[
+                    self._ev_blocks_grid_charge(e.get("hour"), ev_slot_hours, ev_max_charge_kw)
+                    for e in price_forecast[:n_hours]
+                ],
             )
             future = self.hass.async_add_executor_job(solve_fn)
             future.add_done_callback(self._on_dp_solve_done)
@@ -922,30 +929,19 @@ class BatteryCoordinator:
         plan = {}
         for r in results:
             slot_start = price_forecast[r.hour_offset]["hour"] if r.hour_offset < len(price_forecast) else r.hour_offset
-            target_mode = r.target_mode
-            ev_overridden = self._ev_overrides_charge_grid(target_mode, slot_start, ev_slot_hours, ev_max_charge_kw)
-            if ev_overridden:
-                target_mode = MODE_SELF_CONSUME
-            action_kwh = 0.0 if ev_overridden else r.action_kwh
-            action = "Ontladen (DP-optimaal)" if action_kwh < -0.05 else (
-                "Laden (DP-optimaal)" if action_kwh > 0.05 else "Vasthouden (DP-optimaal)")
+            action = "Ontladen (DP-optimaal)" if r.action_kwh < -0.05 else (
+                "Laden (DP-optimaal)" if r.action_kwh > 0.05 else "Vasthouden (DP-optimaal)")
             # Zelfde rekenwijze als net_cost() in dp_optimizer.
             base_kwh = house_load_kwh[r.hour_offset] - pv_surplus_kwh[r.hour_offset]
-            grid_kwh = base_kwh + (action_kwh / eta if action_kwh > 0 else action_kwh * eta)
+            grid_kwh = base_kwh + (r.action_kwh / eta if r.action_kwh > 0 else r.action_kwh * eta)
             without_eur, with_eur = (
                 kwh * (r.price_eur if kwh > 0 else feed_in_eur[r.hour_offset]) for kwh in (base_kwh, grid_kwh))
-            reason = (
-                f"Auto laadt dit uur al zelf vanaf het net -- netladen overgeslagen "
-                f"(DP wilde {r.action_kwh:+.1f} kWh bij €{r.price_eur:.4f}/kWh)"
-                if ev_overridden else
-                f"DP-planning: {r.action_kwh:+.1f} kWh bij €{r.price_eur:.4f}/kWh (incl. slijtagekost, stap {step_hours*60:.0f} min)"
-            )
             plan[slot_start] = {
                 "saving_eur": without_eur - with_eur,
                 "target_soc": r.target_soc, "action": action,
-                "reason": reason,
+                "reason": f"DP-planning: {r.action_kwh:+.1f} kWh bij €{r.price_eur:.4f}/kWh (incl. slijtagekost, stap {step_hours*60:.0f} min)",
                 "price_eur": round(r.price_eur, 5), "sustainability": r.sustainability_score,
-                "target_mode": target_mode, "action_kwh": action_kwh,
+                "target_mode": r.target_mode, "action_kwh": r.action_kwh,
                 "soc_floor": r.soc_floor, "soc_ceiling": r.soc_ceiling,
             }
         self._set_plan(plan)
@@ -1138,21 +1134,17 @@ class BatteryCoordinator:
 
         t_bat = self.data["t_bat"]
 
-        # Batterijverwarming: zit op een eigen huiscircuit (zoals een echt
-        # verwarmingselement) en telt dus als extra huisverbruik op L1 --
-        # niet als ontlading van de batterij. Hysteresis voorkomt snel
-        # aan/uit schakelen rond het instelpunt.
+        # Batterijverwarming: zit in direct contact met de cellen en ontlaadt dus
+        # de batterij zelf (zie p_bat_phases hieronder) i.p.v. los huisverbruik
+        # te zijn. Hysteresis voorkomt snel aan/uit schakelen rond het instelpunt.
         if t_bat < BATTERY_HEATER_SETPOINT_C:
             self.data["batterij_verwarming_actief"] = True
         elif t_bat > BATTERY_HEATER_SETPOINT_C + BATTERY_HEATER_HYSTERESIS_C:
             self.data["batterij_verwarming_actief"] = False
         heater_power_w = BATTERY_HEATER_POWER_W if self.data["batterij_verwarming_actief"] else 0.0
-        if heater_power_w > 0:
-            p_net_phases[0] += heater_power_w
-            p_net_real += heater_power_w
-            self.data["p_net_real"] = p_net_real
+        heater_energy_kwh_step = heater_power_w * dt / 3_600_000.0
         self.data["batterij_verwarming_vermogen_w"] = heater_power_w
-        self.data["batterij_verwarming_energie_kwh"] += heater_power_w * dt / 3_600_000.0
+        self.data["batterij_verwarming_energie_kwh"] += heater_energy_kwh_step
         if heater_power_w > 0:
             heater_cost_delta = (heater_power_w / 1000) * (dt / 3600) * grid_price_now
             self.data["cost_heater_eur"] += heater_cost_delta
@@ -1372,6 +1364,11 @@ class BatteryCoordinator:
             self._finish_cycle_flags(soc, SOC_CHARGE_MAX, ps_active_this_cycle, sell_active)
         self._ps_active = ps_active_this_cycle
 
+        # Thermische bescherming staat los van de gekozen strategie -- de
+        # verwarming ontlaadt de batterij ongeacht modus (ook in Vasthouden).
+        if heater_power_w > 0:
+            p_bat_phases[0] -= heater_power_w
+
         p_total_raw = sum(p_bat_phases)
         eff = self._inv_profile.efficiency_at_load(abs(p_total_raw))
         p_eff = p_total_raw * eff if eff > 0 else 0.0
@@ -1392,7 +1389,7 @@ class BatteryCoordinator:
 
         bat_rte    = self._bat_profile.rte
         p_loss_bat = (1.0 - bat_rte) * abs(p_total_raw)
-        t_bat_ss   = t_out + 0.008 * (p_loss_bat + heater_power_w)
+        t_bat_ss   = t_out + 0.008 * p_loss_bat + BATTERY_HEATER_THERMAL_GAIN_C_PER_W * heater_power_w
         if self._t_bat_internal == 20.0 and self.data["t_bat"] != 20.0:
             self._t_bat_internal = self.data["t_bat"]
         self._t_bat_internal += (dt / 800.0) * (t_bat_ss - self._t_bat_internal)
@@ -1489,13 +1486,17 @@ class BatteryCoordinator:
 
             # Verkoop (duurste blok, zie Regel 2b) levert de terugleverprijs op;
             # ontladen voor eigenverbruik bespaart de huidige inkoopprijs die
-            # anders bij het net was ingekocht.
+            # anders bij het net was ingekocht. De batterijverwarming telt hier
+            # niet mee -- die kost is al apart geboekt via cost_heater_eur
+            # hierboven, dus zonder aftrek zou dezelfde energie dubbel tellen
+            # (als kost én als besparing).
+            billable_energy_out = max(0.0, energy_out_delta - heater_energy_kwh_step)
             sell_fraction = 1.0 if self.data.get("verkoop_actief", False) else 0.0
             self_fraction = 1.0 - sell_fraction
-            self.data["energy_discharged_sold_kwh"] += energy_out_delta * sell_fraction
-            self.data["energy_discharged_self_kwh"] += energy_out_delta * self_fraction
-            export_delta = energy_out_delta * sell_fraction * feed_in_price_now
-            self_delta = energy_out_delta * self_fraction * grid_price_now
+            self.data["energy_discharged_sold_kwh"] += billable_energy_out * sell_fraction
+            self.data["energy_discharged_self_kwh"] += billable_energy_out * self_fraction
+            export_delta = billable_energy_out * sell_fraction * feed_in_price_now
+            self_delta = billable_energy_out * self_fraction * grid_price_now
             self.data["savings_export_eur"] += export_delta
             self.data["savings_self_consumption_eur"] += self_delta
             self.data["savings_today_eur"] += export_delta + self_delta
@@ -1615,6 +1616,7 @@ class BatteryCoordinator:
                 reden  = (f"Huisverbruik gedekt + {export_kw:.1f} kW export. "
                           f"Opbrengst ~€{opbrengst:.4f}/uur bij €{feed_in_price:.4f}/kWh terugleverprijs.")
             else:
+                huis_kw = min(huis_kw, kw)  # De rest (zoals de auto) komt gewoon van het net.
                 bespaard = huis_kw * price
                 suffix = " (handmatige modus)" if mode == MODE_SELF_CONSUME_ONLY else ""
                 uitleg = f"🏠 Eigenverbruik{suffix} — {huis_kw:.1f} kW huis gedekt vanuit batterij"
@@ -2283,4 +2285,3 @@ def _build_attributes(coordinator, data_key: str) -> dict:
         }
 
     return {}
-
