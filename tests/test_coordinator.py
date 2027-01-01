@@ -547,6 +547,41 @@ class TestApplyEvExclusionW(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestEvOverridesChargeGrid(unittest.TestCase):
+    """De DP-planning zelf mag geen CHARGE_GRID-uur inplannen als de auto dat
+    uur al zelf vanaf het net laadt -- zelfde regel als de live override."""
+
+    def test_overridden_when_hour_is_planned_ev_slot(self):
+        c = _make_coordinator(FakeHass())
+        hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+        self.assertTrue(
+            c._ev_overrides_charge_grid(sensor_mod.MODE_CHARGE_GRID, hour, {hour}, ev_max_charge_kw=1.5)
+        )
+
+    def test_not_overridden_when_hour_not_planned(self):
+        c = _make_coordinator(FakeHass())
+        hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+        other_hour = hour + timedelta(hours=1)
+        self.assertFalse(
+            c._ev_overrides_charge_grid(sensor_mod.MODE_CHARGE_GRID, hour, {other_hour}, ev_max_charge_kw=1.5)
+        )
+
+    def test_not_overridden_when_kw_zero(self):
+        c = _make_coordinator(FakeHass())
+        hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+        self.assertFalse(
+            c._ev_overrides_charge_grid(sensor_mod.MODE_CHARGE_GRID, hour, {hour}, ev_max_charge_kw=0.0)
+        )
+
+    def test_not_overridden_for_other_modes(self):
+        c = _make_coordinator(FakeHass())
+        hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+        self.assertFalse(
+            c._ev_overrides_charge_grid(sensor_mod.MODE_SELF_CONSUME, hour, {hour}, ev_max_charge_kw=1.5)
+        )
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
 class TestEvChargingExcludedFromSelfConsume(unittest.TestCase):
     """Integratietest via handle_p1_update: met een geconfigureerde EV-sensor
     trekt de batterij niet leeg om de auto te laden."""

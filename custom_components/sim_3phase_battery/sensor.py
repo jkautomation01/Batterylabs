@@ -786,6 +786,14 @@ class BatteryCoordinator:
         # eraf tot hooguit het gewone verbruik, nooit het huis zelf.
         return min(net_w, max(base_w, net_w - ev_max_charge_kw * 1000))
 
+    def _ev_overrides_charge_grid(self, target_mode: str, slot_start, ev_slot_hours: set, ev_max_charge_kw: float) -> bool:
+        """True als de auto dit uur al zelf vanaf het net laadt (Tesla Smart
+        Charging heeft het al ingepland) -- netladen voor de batterij is dan
+        zinloos, ook al was het DP-optimaal op prijs."""
+        if target_mode != MODE_CHARGE_GRID or ev_max_charge_kw <= 0 or not hasattr(slot_start, "astimezone"):
+            return False
+        return slot_start.astimezone().replace(minute=0, second=0, microsecond=0) in ev_slot_hours
+
     async def _build_plan_dp(self, now_local, price_forecast, profile_weight=1.0):
         if self._dp_building:
             _LOGGER.debug("BatteryLabs: DP-optimizer nog bezig, sla deze rebuild over")
@@ -907,19 +915,30 @@ class BatteryCoordinator:
         plan = {}
         for r in results:
             slot_start = price_forecast[r.hour_offset]["hour"] if r.hour_offset < len(price_forecast) else r.hour_offset
-            action = "Ontladen (DP-optimaal)" if r.action_kwh < -0.05 else (
-                "Laden (DP-optimaal)" if r.action_kwh > 0.05 else "Vasthouden (DP-optimaal)")
+            target_mode = r.target_mode
+            ev_overridden = self._ev_overrides_charge_grid(target_mode, slot_start, ev_slot_hours, ev_max_charge_kw)
+            if ev_overridden:
+                target_mode = MODE_SELF_CONSUME
+            action_kwh = 0.0 if ev_overridden else r.action_kwh
+            action = "Ontladen (DP-optimaal)" if action_kwh < -0.05 else (
+                "Laden (DP-optimaal)" if action_kwh > 0.05 else "Vasthouden (DP-optimaal)")
             # Zelfde rekenwijze als net_cost() in dp_optimizer.
             base_kwh = house_load_kwh[r.hour_offset] - pv_surplus_kwh[r.hour_offset]
-            grid_kwh = base_kwh + (r.action_kwh / eta if r.action_kwh > 0 else r.action_kwh * eta)
+            grid_kwh = base_kwh + (action_kwh / eta if action_kwh > 0 else action_kwh * eta)
             without_eur, with_eur = (
                 kwh * (r.price_eur if kwh > 0 else feed_in_eur[r.hour_offset]) for kwh in (base_kwh, grid_kwh))
+            reason = (
+                f"Auto laadt dit uur al zelf vanaf het net -- netladen overgeslagen "
+                f"(DP wilde {r.action_kwh:+.1f} kWh bij €{r.price_eur:.4f}/kWh)"
+                if ev_overridden else
+                f"DP-planning: {r.action_kwh:+.1f} kWh bij €{r.price_eur:.4f}/kWh (incl. slijtagekost, stap {step_hours*60:.0f} min)"
+            )
             plan[slot_start] = {
                 "saving_eur": without_eur - with_eur,
                 "target_soc": r.target_soc, "action": action,
-                "reason": f"DP-planning: {r.action_kwh:+.1f} kWh bij €{r.price_eur:.4f}/kWh (incl. slijtagekost, stap {step_hours*60:.0f} min)",
+                "reason": reason,
                 "price_eur": round(r.price_eur, 5), "sustainability": r.sustainability_score,
-                "target_mode": r.target_mode, "action_kwh": r.action_kwh,
+                "target_mode": target_mode, "action_kwh": action_kwh,
                 "soc_floor": r.soc_floor, "soc_ceiling": r.soc_ceiling,
             }
         self._set_plan(plan)
