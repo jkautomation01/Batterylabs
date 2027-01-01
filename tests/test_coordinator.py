@@ -213,6 +213,77 @@ class TestHandleP1UpdateFuseProtection(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
+class TestChargeGridPreemptedByEv(unittest.TestCase):
+    """Netladen vanaf de DP (CHARGE_GRID) terwijl de auto ook laadt is zinloos --
+    je stopt dan grid-stroom in twee accu's tegelijk. Voor die cyclus valt het
+    terug op eigenverbruik (ontladen voor het overige huisverbruik) i.p.v. het
+    DP-plan te volgen."""
+
+    def test_discharges_for_house_load_instead_of_grid_charging_while_ev_charges(self):
+        import asyncio
+
+        config = _base_config()
+        config["ev_charging_power_sensor"] = "sensor.ev_power"
+        hass = FakeHass()
+        hass.states.set("sensor.l1_import", "6.0")  # grotendeels de auto
+        hass.states.set("sensor.l1_export", "0")
+        for i in (2, 3):
+            hass.states.set(f"sensor.l{i}_import", "0")
+            hass.states.set(f"sensor.l{i}_export", "0")
+        hass.states.set("sensor.ev_power", "5.8")  # 5800W daarvan is de auto
+        c = _make_coordinator(hass, config)
+
+        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        c._plan_step_hours = 1.0
+        c._set_plan({
+            now_utc: {
+                "target_mode": dp_optimizer.MODE_CHARGE_GRID,
+                "action_kwh": 5.0,
+                "soc_floor": 10.0,
+                "soc_ceiling": 90.0,
+            }
+        })
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        # Niet laden vanaf het net terwijl de auto laadt -- in plaats daarvan
+        # ontladen voor het overige huisverbruik (~200W).
+        self.assertLess(c.data["p1"], 0.0)
+        self.assertGreater(c.data["p1"], -400.0)
+
+    def test_still_charges_from_grid_when_ev_not_charging(self):
+        import asyncio
+
+        config = _base_config()
+        config["ev_charging_power_sensor"] = "sensor.ev_power"
+        hass = FakeHass()
+        for i in (1, 2, 3):
+            hass.states.set(f"sensor.l{i}_import", "0")
+            hass.states.set(f"sensor.l{i}_export", "0")
+        hass.states.set("sensor.ev_power", "0")
+        c = _make_coordinator(hass, config)
+
+        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        c._plan_step_hours = 1.0
+        c._set_plan({
+            now_utc: {
+                "target_mode": dp_optimizer.MODE_CHARGE_GRID,
+                "action_kwh": 30.0,
+                "soc_floor": 10.0,
+                "soc_ceiling": 90.0,
+            }
+        })
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertGreater(c.data["p1"], 0.0)
+        self.assertGreater(c.data["p2"], 0.0)
+        self.assertGreater(c.data["p3"], 0.0)
+
+
+@unittest.skipUnless(HAS_HA, "homeassistant package not installed in this environment")
 class TestUpdateGapTransparency(unittest.TestCase):
     def test_large_gap_is_logged_and_counted(self):
         import asyncio

@@ -156,6 +156,7 @@ class BatteryCoordinator:
         self._last_slow_run = datetime.now()
         self._last_plan_hour = -1
         self._last_forecast_record_hour = -1
+        self._hour_acc = ("", 0.0, 0.0, 0)  # uur, som verbruik (W), som zon (W), aantal metingen
 
         bat_model = config.get("battery_model", "US5000")
         inv_model = config.get("inverter_model", "MultiPlus-II 48/5000")
@@ -725,22 +726,21 @@ class BatteryCoordinator:
             _LOGGER.debug("BatteryLabs: forecast.solar service-call mislukt (%s), val terug op Gauss-curve", exc)
 
     def _estimated_savings_24h(self, plan: dict) -> float:
-        total = 0.0
-        cap_wh = self._cap_wh
-        for entry in plan.values():
-            action = entry.get("action", "")
-            price = entry.get("price_eur", 0.0)
-            if "Ontladen" in action and price > 0:
-                discharge_kwh = (cap_wh * 0.20 / 1000) * (self._plan_step_hours or 1.0)
-                total += discharge_kwh * price
-        return round(total, 4)
+        """Netkosten zonder batterij min netkosten met batterij, volgens het plan."""
+        end = datetime.now(timezone.utc) + timedelta(hours=24)
+        return round(sum(plan[ts].get("saving_eur", 0.0) for ts in self._plan_keys_sorted if ts < end), 4)
 
-    def _evaluate_forecast_learning(self, now_local, actual_load_kw):
-        """Vergelijkt de voorspelling van een uur geleden met de werkelijkheid nu."""
-        key = (now_local - timedelta(hours=1)).strftime("%Y-%m-%d-%H")
-        actual_pv_w = self.data.get("solar_to_bat", 0.0) + self.data.get("solar_to_grid", 0.0)
-        actual_load_w = actual_load_kw * 1000
-        did_eval = forecast_learning.evaluate_hour(self._forecast_learning, key, actual_pv_w, actual_load_w)
+    def _evaluate_forecast_learning(self, now_local, actual_load_kw, actual_pv_w):
+        """Vergelijkt na elk uur de voorspelling met het gemiddelde van dat hele uur."""
+        hour_key = now_local.strftime("%Y-%m-%d-%H")
+        key, load_w, pv_w, n = self._hour_acc
+        did_eval = False
+        if key != hour_key:
+            # Minder dan een half uur gemeten (herstart): geen eerlijke vergelijking.
+            if n >= 30:
+                did_eval = forecast_learning.evaluate_hour(self._forecast_learning, key, pv_w / n, load_w / n)
+            load_w, pv_w, n = 0.0, 0.0, 0
+        self._hour_acc = (hour_key, load_w + actual_load_kw * 1000, pv_w + actual_pv_w, n + 1)
         if did_eval:
             self.data["forecast_leren_samenvatting"] = forecast_learning.summary_text(self._forecast_learning)
             self.data["forecast_leren_pv_nauwkeurigheid"] = forecast_learning.accuracy_pct(
@@ -909,7 +909,13 @@ class BatteryCoordinator:
             slot_start = price_forecast[r.hour_offset]["hour"] if r.hour_offset < len(price_forecast) else r.hour_offset
             action = "Ontladen (DP-optimaal)" if r.action_kwh < -0.05 else (
                 "Laden (DP-optimaal)" if r.action_kwh > 0.05 else "Vasthouden (DP-optimaal)")
+            # Zelfde rekenwijze als net_cost() in dp_optimizer.
+            base_kwh = house_load_kwh[r.hour_offset] - pv_surplus_kwh[r.hour_offset]
+            grid_kwh = base_kwh + (r.action_kwh / eta if r.action_kwh > 0 else r.action_kwh * eta)
+            without_eur, with_eur = (
+                kwh * (r.price_eur if kwh > 0 else feed_in_eur[r.hour_offset]) for kwh in (base_kwh, grid_kwh))
             plan[slot_start] = {
+                "saving_eur": without_eur - with_eur,
                 "target_soc": r.target_soc, "action": action,
                 "reason": f"DP-planning: {r.action_kwh:+.1f} kWh bij €{r.price_eur:.4f}/kWh (incl. slijtagekost, stap {step_hours*60:.0f} min)",
                 "price_eur": round(r.price_eur, 5), "sustainability": r.sustainability_score,
@@ -1259,6 +1265,17 @@ class BatteryCoordinator:
                 sc_phases, sc_real, inv_max_per_phase, max_discharge_w,
             )
 
+            # Terwijl de auto echt laadt is netladen voor de batterij zinloos --
+            # je stopt dan grid-stroom in twee accu's tegelijk. Val voor déze
+            # cyclus terug op eigenverbruik (dekt alleen het overige huisverbruik,
+            # sc_real/sc_phases sluiten de auto immers al uit) i.p.v. het
+            # DP-plan te negeren voor de rest van de dag.
+            ev_charging_live = self._safe_state(
+                self._config.get("ev_charging_power_sensor", "")) * 1000 > POWER_ACTIVE_THRESHOLD_W
+            effective_target_mode = (
+                MODE_SELF_CONSUME if target_mode == MODE_CHARGE_GRID and ev_charging_live else target_mode
+            )
+
             for i in range(3):
                 p_phase = p_net_phases[i]
 
@@ -1275,7 +1292,7 @@ class BatteryCoordinator:
                     continue
 
                 # 2. DP-plan: laden op het net.
-                if target_mode == MODE_CHARGE_GRID and soc < charge_ceiling:
+                if effective_target_mode == MODE_CHARGE_GRID and soc < charge_ceiling:
                     fuse_headroom_w = max(0.0, fuse_capacity_w_per_phase - max(0.0, p_phase))
                     target = min(plan_power_w_per_phase, inv_max_per_phase, max_charge_w / 3, fuse_headroom_w)
                     p_bat_phases[i] = self._ramp_charge(i, target, dt)
@@ -1289,7 +1306,7 @@ class BatteryCoordinator:
                 #     overschot gaat het net op. Harde vloer als guard tegen
                 #     SoC-drift t.o.v. het geplande traject (de DP respecteert
                 #     min_soc zelf al bij het plannen, dit is een extra net).
-                if target_mode == MODE_DISCHARGE_SELL:
+                if effective_target_mode == MODE_DISCHARGE_SELL:
                     sell_soc_ok = (soc > sell_floor) or (self._ps_active and soc > sell_floor - 1.5)
                     if sell_soc_ok:
                         raw_target = min(plan_power_w_per_phase, inv_max_per_phase, max_discharge_w / 3)
@@ -1305,7 +1322,7 @@ class BatteryCoordinator:
                 #    voor déze stap plant, of als het plan ontbreekt/verlopen
                 #    is (fallback, geen blok-zoek meer -- simpelweg altijd
                 #    veilig eigenverbruik dekken zolang er geen actueel advies is).
-                if (target_mode == MODE_SELF_CONSUME or not current_plan) and self_consume_targets[i] > 0:
+                if (effective_target_mode == MODE_SELF_CONSUME or not current_plan) and self_consume_targets[i] > 0:
                     soc_ok = (soc > discharge_floor) or (self._ps_active and soc > discharge_floor - 1.5)
                     if soc_ok:
                         deliver = self._ramp_discharge(i, self_consume_targets[i], dt)
@@ -1599,11 +1616,16 @@ class BatteryCoordinator:
         self.data["_pv_hourly"] = self._get_pv_hourly_forecast()
         self.data["pv_forecast_today_kwh"] = round(sum(self.data["_pv_hourly"]) / 1000, 3)
 
-        p_bat_contribution = max(0.0, -self.data["p_total"])
-        # Zonder de auto: die laadt van het net en hoort niet in het geleerde huisverbruik.
+        # Alleen de echte meter, zonder de auto. De batterij is gesimuleerd: die meter ziet haar
+        # nooit, dus haar ontlading hier optellen telt het huisverbruik dubbel.
         ev_kw = max(0.0, self._safe_state(self._config.get("ev_charging_power_sensor", "")))
-        p_gross_consumption_kw = max(0.0, (sum(p_net_phases) + p_bat_contribution) / 1000 - ev_kw)
-        if p_gross_consumption_kw > 0:
+        # De meter ziet het huis na aftrek van de zon. Het plan trekt de zonverwachting er zelf af,
+        # dus de echte opbrengst moet er hier weer bij.
+        pv_sensor = self._config.get("pv_power_sensor", "")
+        pv_kw = self._safe_state(pv_sensor, fallback=-1.0) if pv_sensor else 0.0
+        pv_known = pv_kw >= 0
+        p_gross_consumption_kw = max(0.0, sum(p_net_phases) / 1000 + pv_kw - ev_kw)
+        if pv_known and p_gross_consumption_kw > 0:
             day = now_local.weekday()
             hour = now_local.hour
             old = self._profile[day][hour]
@@ -1617,7 +1639,10 @@ class BatteryCoordinator:
                 self._profile_days[day][hour] = set(sorted(slot_days)[-PROFILE_DAYS_CAP:])
 
         self._update_profile_progress()
-        self._evaluate_forecast_learning(now_local, p_gross_consumption_kw)
+        if pv_known:
+            self._evaluate_forecast_learning(
+                now_local, p_gross_consumption_kw,
+                pv_kw * 1000 if pv_sensor else self.data["solar_to_bat"] + self.data["solar_to_grid"])
         if now_local.hour != self._last_forecast_record_hour:
             self._last_forecast_record_hour = now_local.hour
             day_rec = now_local.weekday()
@@ -1671,7 +1696,7 @@ class BatteryCoordinator:
         if mode == MODE_AUTO:
             price_forecast = self._parse_price_forecast()
             self.data["_price_forecast"] = price_forecast
-            spread_prices = [e.get("price_eur", 0) for e in price_forecast] if price_forecast else [price]
+            spread_prices = [e.get("price_eur", 0) for e in price_forecast] if price_forecast else [self.data["_price_now"]]
             day_spread_now = (max(spread_prices) - min(spread_prices)) if spread_prices else 0.0
             spread_scale_now = 0.0
             if day_spread_now > PRICE_SPREAD_MIN_EUR:
@@ -1732,10 +1757,8 @@ class BatteryCoordinator:
         )
 
         p_net_real = sum(p_net_phases)
-        p_bat = self.data["p_total"]
-        p_discharge = max(0.0, -p_bat)
         p_import = max(0.0, p_net_real)
-        gross_consumption = max(0.001, p_import + p_discharge) / 1000
+        gross_consumption = max(0.001, p_import) / 1000
         s_bat = max(0.0, self.data.get("solar_to_bat", 0.0))
         s_grid = max(0.0, self.data.get("solar_to_grid", 0.0))
         solar_generated = (s_bat + s_grid) / 1000
@@ -2220,7 +2243,7 @@ def _build_attributes(coordinator, data_key: str) -> dict:
 
     if data_key == "plan_savings_24h":
         return {
-            "basis": "Geschatte ontlading × verwachte prijs per duur uur",
+            "basis": "Netkosten zonder batterij min netkosten met batterij, volgens het plan",
             "plan_stappen": len(c._plan),
             "profiel_betrouwbaar": d.get("profile_pct", 0) >= 100,
         }
