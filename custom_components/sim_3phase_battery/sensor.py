@@ -1294,6 +1294,14 @@ class BatteryCoordinator:
             effective_target_mode = (
                 MODE_SELF_CONSUME if target_mode == MODE_CHARGE_GRID and ev_charging_live else target_mode
             )
+            # Bij IDLE/Vasthouden telt eigenverbruik ook mee als de dagprijs-
+            # spread de arbitragedrempel niet eens haalt (arbitrage_actief=
+            # False) -- dan is "SoC vasthouden voor later" sowieso niks
+            # waard, dus dekt de batterij gewoon het actuele huisverbruik.
+            self_consume_eligible = (
+                effective_target_mode == MODE_SELF_CONSUME or not current_plan
+                or (effective_target_mode == MODE_IDLE and not self.data.get("arbitrage_actief", False))
+            )
 
             for i in range(3):
                 p_phase = p_net_phases[i]
@@ -1341,7 +1349,7 @@ class BatteryCoordinator:
                 #    voor déze stap plant, of als het plan ontbreekt/verlopen
                 #    is (fallback, geen blok-zoek meer -- simpelweg altijd
                 #    veilig eigenverbruik dekken zolang er geen actueel advies is).
-                if (effective_target_mode == MODE_SELF_CONSUME or not current_plan) and self_consume_targets[i] > 0:
+                if self_consume_eligible and self_consume_targets[i] > 0:
                     soc_ok = (soc > discharge_floor) or (self._ps_active and soc > discharge_floor - 1.5)
                     if soc_ok:
                         deliver = self._ramp_discharge(i, self_consume_targets[i], dt)
