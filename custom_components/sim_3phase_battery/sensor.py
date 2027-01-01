@@ -869,6 +869,13 @@ class BatteryCoordinator:
             feed_in_now if fixed or not isinstance(e.get("feed_in_eur"), (int, float)) else e["feed_in_eur"]
             for e in price_forecast[:n_hours]
         ]
+        # Zonder salderingsregeling is de terugleverprijs structureel lager dan de
+        # inkoopprijs, dus de planner jaagt niet meer op verkoopwinst -- alleen nog
+        # op zo min mogelijk netimport (huis zo lang mogelijk overbruggen met de
+        # batterij, alleen goedkoop bijladen als dat niet gaat lukken). De DP krijgt
+        # hiervoor €0 terugleverwaarde mee; feed_in_eur zelf blijft de echte prijs
+        # voor de saving_eur-weergave hieronder.
+        dp_feed_in_eur = None
         self._dp_building = True
         t_start = time.monotonic()
         try:
@@ -886,7 +893,7 @@ class BatteryCoordinator:
                 max_soc=95.0,
                 wear_coeff_eur=wear_coeff_eur,
                 pv_surplus_kwh=pv_surplus_kwh,
-                feed_in_eur=feed_in_eur,
+                feed_in_eur=dp_feed_in_eur,
                 sustainability_weight=0.05,
                 step_hours=step_hours,
             )
