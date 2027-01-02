@@ -931,6 +931,15 @@ class BatteryCoordinator:
             slot_start = price_forecast[r.hour_offset]["hour"] if r.hour_offset < len(price_forecast) else r.hour_offset
             action = "Ontladen (DP-optimaal)" if r.action_kwh < -0.05 else (
                 "Laden (DP-optimaal)" if r.action_kwh > 0.05 else "Vasthouden (DP-optimaal)")
+            # dp_optimizer classificeert DISCHARGE_SELL puur op het teken van
+            # grid_kwh (ontlaadt meer dan het huis nodig heeft), niet op of dat
+            # ook echt iets oplevert. Met feed_in_eur=None hierboven is elke
+            # "verkoop" hier sowieso €0 waard -- dus voor dít plan (alleen hier
+            # wordt solve() met feed_in_eur=None aangeroepen) is DISCHARGE_SELL
+            # betekenisloos en wordt het behandeld als gewoon eigenverbruik.
+            target_mode = r.target_mode
+            if target_mode == MODE_DISCHARGE_SELL:
+                target_mode = MODE_SELF_CONSUME
             # Zelfde rekenwijze als net_cost() in dp_optimizer.
             base_kwh = house_load_kwh[r.hour_offset] - pv_surplus_kwh[r.hour_offset]
             grid_kwh = base_kwh + (r.action_kwh / eta if r.action_kwh > 0 else r.action_kwh * eta)
@@ -941,7 +950,7 @@ class BatteryCoordinator:
                 "target_soc": r.target_soc, "action": action,
                 "reason": f"DP-planning: {r.action_kwh:+.1f} kWh bij €{r.price_eur:.4f}/kWh (incl. slijtagekost, stap {step_hours*60:.0f} min)",
                 "price_eur": round(r.price_eur, 5), "sustainability": r.sustainability_score,
-                "target_mode": r.target_mode, "action_kwh": r.action_kwh,
+                "target_mode": target_mode, "action_kwh": r.action_kwh,
                 "soc_floor": r.soc_floor, "soc_ceiling": r.soc_ceiling,
             }
         self._set_plan(plan)
@@ -1577,6 +1586,9 @@ class BatteryCoordinator:
             elif target_mode == MODE_IDLE:
                 uitleg  = "⏸ Standby — DP-plan houdt SoC vast voor later"
                 reden   = current_plan.get("reason", f"SoC {soc:.0f}%")
+            elif target_mode == MODE_CHARGE_GRID:
+                uitleg  = "⏸ Standby — laadplafond bereikt"
+                reden   = f"SoC {soc:.0f}% zit al op of boven het laadplafond, dus wordt het geplande laden overgeslagen."
             else:
                 uitleg  = "⏸ Standby"
                 reden   = f"SoC {soc:.0f}%"
