@@ -692,6 +692,33 @@ class TestBatteryHeater(unittest.TestCase):
         self.assertLess(c.data["p1"], 0.0)  # zichtbaar ontladen, niet "uit het niets"
         self.assertEqual(c.data["p_net_real"], 0.0)  # niet óók als extra netimport geboekt
 
+    def test_heater_draw_does_not_leak_into_net_simulation_as_export(self):
+        import asyncio
+
+        hass = FakeHass()
+        hass.states.set("sensor.l1_import", "0.15")  # 150W huisverbruik op fase 1
+        hass.states.set("sensor.l1_export", "0")
+        for i in (2, 3):
+            hass.states.set(f"sensor.l{i}_import", "0")
+            hass.states.set(f"sensor.l{i}_export", "0")
+        c = _make_coordinator(hass)
+        c.data["mode"] = sensor_mod.MODE_SELF_CONSUME_ONLY
+        # Koude batterij -> verwarming slaat aan bovenop het eigenverbruik.
+        c.data["t_bat"] = -5.0
+        c._t_bat_internal = -5.0
+        c._last_run = datetime.now() - timedelta(seconds=10)
+
+        asyncio.run(c.handle_p1_update())
+
+        self.assertTrue(c.data["batterij_verwarming_actief"])
+        # p1 ontlaadt voor het huis (150W) én de verwarming (100W) -- zichtbaar
+        # meer dan het huis alleen nodig heeft.
+        self.assertLess(c.data["p1"], -150.0)
+        # Maar de net-simulatie mag daardoor geen export tonen: de verwarming
+        # put uit de cellen, niet van het net af.
+        self.assertGreaterEqual(c.data["sim_p1"], -1e-6)
+        self.assertGreaterEqual(c.data["sim_p_total"], -1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

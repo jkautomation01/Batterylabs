@@ -1523,8 +1523,12 @@ class BatteryCoordinator:
         new_soc = soc + (p_eff * (dt / 3600) / cap_wh_effective) * 100
         self.data["soc"] = max(0.0, min(100.0, new_soc))
 
-        self.data["sim_p_total"] = p_net_real + p_total_raw
-        self.data["sim_p1"] = p_net_phases[0] + p_bat_phases[0]
+        # Verwarming put rechtstreeks uit de cellen (DC-zijde, vóór de omvormer)
+        # en komt dus nooit als AC-vermogen op het net -- hier weer optellen om
+        # de net-simulatie op het dispatch-besluit te baseren, niet op de
+        # interne onttrekking (anders "exporteert" de verwarming zichzelf).
+        self.data["sim_p_total"] = p_net_real + p_total_raw + heater_power_w
+        self.data["sim_p1"] = p_net_phases[0] + p_bat_phases[0] + heater_power_w
         self.data["sim_p2"] = p_net_phases[1] + p_bat_phases[1]
         self.data["sim_p3"] = p_net_phases[2] + p_bat_phases[2]
 
