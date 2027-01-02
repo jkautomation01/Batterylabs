@@ -26,13 +26,28 @@ PROFILE_DAYS_CAP = 35
 PROFILE_EMA_ALPHA = 0.1
 
 # ---------------------------------------------------------------------------
-# Prijsclassificatie (Zonneplan forecast)
+# Prijzen (Zonneplan forecast)
 # ---------------------------------------------------------------------------
 ZONNEPLAN_PRICE_DIVISOR = 10_000_000  # millionths van euro per kWh
-
-PRICE_PERCENTILE_CHEAP = 30
-PRICE_PERCENTILE_EXPENSIVE = 70
 PRICE_NEGATIVE_THRESHOLD = 0.0
+
+# Hoofdzekering-bescherming: laadvermogen wordt begrensd zodat huislast +
+# batterijlading per fase nooit boven dit percentage van de zekeringswaarde komt.
+FUSE_AMPERE_DEFAULT = 25.0
+FUSE_SAFETY_PCT_DEFAULT = 90.0
+GRID_VOLTAGE_V = 230.0
+
+# Batterijverwarming: houdt celtemperatuur boven de laadgrens in de winter.
+# Zit in direct contact met de cellen, dus ontlaadt de batterij zelf (telt
+# mee in SoC/vermogen/slijtage) i.p.v. los huisverbruik te zijn.
+BATTERY_HEATER_POWER_W = 100.0
+BATTERY_HEATER_SETPOINT_C = 5.0
+BATTERY_HEATER_HYSTERESIS_C = 2.0
+# Thermische koppeling van het verwarmingselement op de celtemperatuur, in
+# °C/W. Fors sterker dan de generieke 0.008 voor incidentele ontlaadverliezen
+# (die zich door het hele pakket moeten verspreiden) omdat dit element
+# rechtstreeks tegen de cellen zit.
+BATTERY_HEATER_THERMAL_GAIN_C_PER_W = 0.05
 
 # Spread-arbitrage: verschil tussen duurste en goedkoopste uur van de dag.
 # Onder de drempel is arbitrage de cyclus-slijtage niet waard -> vasthouden.
@@ -46,15 +61,22 @@ PRICE_SPREAD_MAX_DEPTH_PCT = 25.0    # Max SoC-verandering per uur bij volledige
 # Nodig zodra saldering wegvalt en export minder oplevert dan afname kost.
 FEED_IN_MODE_FIXED = "fixed"
 FEED_IN_MODE_SENSOR = "sensor"
+FEED_IN_MODE_ZONNEBONUS = "zonnebonus"
 FEED_IN_TARIFF_DEFAULT_EUR = 0.00
+
+# Zonneplan Zonnebonus: 10% opslag op (kale marktprijs + inkoopvergoeding),
+# alleen tussen zonsopkomst en zonsondergang en alleen als dat positief is.
+# De kale marktprijs is niet los beschikbaar in de Zonneplan/ANWB-sensoren --
+# die geven alleen de all-in koopprijs -- en wordt dus afgeleid door btw,
+# energiebelasting en inkoopkosten (afname) eraf te halen.
+ZONNEBONUS_SURCHARGE_EUR = 0.02
+ZONNEBONUS_PCT = 10.0
+MARKET_PRICE_MARKUP_DEFAULT_EUR = 0.17
+VAT_PCT_DEFAULT = 21.0
 
 # ---------------------------------------------------------------------------
 # Optimizer
 # ---------------------------------------------------------------------------
-OPTIMIZER_SOC_BUFFER_PCT = 5.0
-OPTIMIZER_PLAN_HORIZON_H = 24
-OPTIMIZER_SOLAR_SURPLUS_THRESHOLD_W = 200.0
-
 SOLAR_GAUSS_PEAK_HOUR = 13.0
 SOLAR_GAUSS_SIGMA = 3.0
 
@@ -63,7 +85,23 @@ SOLAR_GAUSS_SIGMA = 3.0
 # ---------------------------------------------------------------------------
 DC_VOLTAGE_MIN = 44.5
 POWER_ACTIVE_THRESHOLD_W = 5.0
+SOLAR_SURPLUS_PHASE_THRESHOLD_W = 10.0
+# Een echte hybride omvormer reageert al binnen een paar AC-cycli; dit getal
+# dient vooral om P1-ruis niet 1-op-1 door te laten, niet om hardware na te bootsen.
+CHARGE_RAMP_W_PER_S = 4000.0
 INV_THERMAL_RESISTANCE = 110.0
+
+# Vloer-verhoger bovenop min_soc, gebruikt door de DP-/greedy-planner (niet
+# door live dispatch) -- historisch de "peak_shaving_min_soc"-sleutel, maar
+# die losse peak-shaving-dispatch is vervallen; deze vloer-rol bleef wel
+# nodig en is hernoemd naar dp_reserve_floor_soc.
+DP_RESERVE_FLOOR_SOC_DEFAULT = 15.0
+
+# Boven deze tussenpoos tussen twee P1-updates (bv. na een HA-herstart) wordt
+# de boekhoudkundige dt wel op 5s geclipt (voorkomt een gefantaseerde
+# energie-sprong), maar wordt het gat zichtbaar gelogd/geteld i.p.v. stil
+# genegeerd.
+UPDATE_GAP_WARNING_THRESHOLD_S = 30.0
 
 # ---------------------------------------------------------------------------
 # Degradatie & Health
@@ -75,11 +113,27 @@ TEMP_BAT_CAUTION_LOW = 5.0
 # ---------------------------------------------------------------------------
 # Modi
 # ---------------------------------------------------------------------------
-MODE_ECO = "Eco (Zelfverbruik)"
-MODE_SMART = "Smart (Dynamic)"
-MODE_FORCE = "Full Charge (Force)"
-MODE_SMART_PRO = "Smart Pro (Predictief)"
-ALL_MODES = [MODE_ECO, MODE_SMART, MODE_FORCE, MODE_SMART_PRO]
+MODE_AUTO = "Automatisch"
+MODE_SELF_CONSUME_ONLY = "Eigenverbruik"
+MODE_DISCHARGE_ONLY = "Alleen Ontladen / Verkopen"
+MODE_FORCE_CHARGE = "Noodlading (Volladen)"
+MODE_HOLD = "Vasthouden"
+ALL_MODES = [MODE_AUTO, MODE_SELF_CONSUME_ONLY, MODE_DISCHARGE_ONLY, MODE_FORCE_CHARGE, MODE_HOLD]
+
+# Extra SoC-marge boven min_soc voor handmatige eigenverbruik-modus (zelfde
+# marge als de bestaande DP-fallback-vloer).
+SELF_CONSUME_RESERVE_MARGIN_PCT = 2.0
+# Vaste marge boven min_soc voor de verkoop-/ontlaad-vloer (discharge_only en
+# DISCHARGE_SELL), gecombineerd met sell_reserve_soc via max().
+SELL_RESERVE_MIN_SOC_MARGIN_PCT = 10.0
+
+# ---------------------------------------------------------------------------
+# EV / auto-opladen
+# ---------------------------------------------------------------------------
+# Verwacht laadvermogen tijdens een door Tesla Smart Charging geselecteerd
+# uur, gebruikt om dat uur uit house_load_kwh te halen (zie _build_plan_dp).
+# 0 = forecast-nudge uitgeschakeld (standaard, geen EV geconfigureerd).
+EV_MAX_CHARGE_POWER_KW_DEFAULT = 0.0
 
 # ---------------------------------------------------------------------------
 # Voortgangsstatus labels
@@ -88,58 +142,3 @@ PROFILE_STATUS_LEARNING = "Leren"
 PROFILE_STATUS_ACTIVE_LIMITED = "Actief (beperkte data)"
 PROFILE_STATUS_ACTIVE_RELIABLE = "Actief (betrouwbaar)"
 
-# ---------------------------------------------------------------------------
-# Contracttype
-# ---------------------------------------------------------------------------
-CONTRACT_DYNAMIC = "Dynamisch (Zonneplan)"
-CONTRACT_FIXED = "Vast tarief"
-CONTRACT_TYPES = [CONTRACT_DYNAMIC, CONTRACT_FIXED]
-
-# Standaard tijdsblokken voor vast contract — (start_uur, eind_uur, classificatie)
-# Classificaties: "cheap", "normal", "expensive"
-FIXED_CONTRACT_TIME_BLOCKS_DEFAULT = [
-    (0,  7,  "cheap"),      # Nacht: laag netverbruik
-    (7,  9,  "expensive"),  # Ochtendpiek: ontbijt, douche, vertrek
-    (9,  16, "normal"),     # Dag: PV-periode, normaal verbruik
-    (16, 23, "expensive"),  # Avondpiek: koken, entertainment, laden auto
-    (23, 24, "cheap"),      # Late nacht: laag verbruik
-]
-
-# ---------------------------------------------------------------------------
-# EV-bewustzijn
-# ---------------------------------------------------------------------------
-EV_MIN_SOC_DEFAULT = 40.0           # % — default reserve tijdens EV-laden
-
-# ---------------------------------------------------------------------------
-# Systeemaanbeveling — drempelwaarden
-# ---------------------------------------------------------------------------
-ADVISOR_MIN_DAYS = 14               # Dagen data voor eerste advies
-
-# Stabiliteitsdrempels: minimale score-afwijking voor advieswijziging
-ADVISOR_STABILITY_14D  = 0.30       # < 30 dagen: 30% afwijking nodig
-ADVISOR_STABILITY_30D  = 0.20       # 30–90 dagen: 20% afwijking nodig
-ADVISOR_STABILITY_90D  = 0.15       # 90+ dagen: 15% afwijking nodig
-
-# Omvormer dimensionering
-ADVISOR_INV_OVERLOAD_PCT   = 0.85   # >85% van limiet = ondervermogen
-ADVISOR_INV_UNDERLOAD_PCT  = 0.25   # <25% van limiet = overdimensioneerd
-
-# Capaciteit
-ADVISOR_CAP_EMPTY_PCT      = 0.20   # >20% van dagen leeg vóór 23:00 = te klein
-ADVISOR_CAP_SURPLUS_SOC    = 0.50   # Gemiddelde eind-SoC >50% = overcapaciteit
-
-# Levensduur (DoD-patronen)
-ADVISOR_DOD_HEALTHY_MIN    = 0.40   # DoD < 40% = onderbenutt
-ADVISOR_DOD_HEALTHY_MAX    = 0.70   # DoD > 70% = verhoogde slijtage
-ADVISOR_DOD_HIGH_WEAR      = 0.80   # DoD > 80% = hoge slijtage
-
-# Advies labels
-ADVISOR_LABEL_OPTIMAL      = "Optimaal"
-ADVISOR_LABEL_TOO_SMALL    = "Te klein"
-ADVISOR_LABEL_OVERSIZED    = "Overdimensioneerd"
-ADVISOR_LABEL_UNDERPOWER   = "Ondervermogen"
-ADVISOR_LABEL_HEALTHY      = "Gezond"
-ADVISOR_LABEL_HIGH_WEAR    = "Hoge slijtage"
-ADVISOR_LABEL_UNDERUSED    = "Onderbenutt"
-ADVISOR_LABEL_ALT_AVAILABLE = "Alternatief beschikbaar"
-ADVISOR_LABEL_INSUFFICIENT_DATA = "Onvoldoende data"

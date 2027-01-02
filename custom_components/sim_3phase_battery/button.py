@@ -4,6 +4,7 @@ import logging
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
@@ -30,6 +31,7 @@ class ProfileResetButton(ButtonEntity):
         self._attr_name = "BatteryLabs Reset Leerprofiel"
         self._attr_unique_id = f"bl_reset_profile_{config_entry.entry_id}"
         self._attr_icon = "mdi:brain"
+        self._attr_entity_category = EntityCategory.CONFIG
 
     async def async_press(self) -> None:
         """
@@ -51,5 +53,5 @@ class ProfileResetButton(ButtonEntity):
             "name": "BatteryLabs Systeem",
             "manufacturer": "BatteryLabs",
             "model": "Smart 3-Phase Simulator",
-            "sw_version": "4.0.0",
+            "sw_version": "6.0.0",
         }

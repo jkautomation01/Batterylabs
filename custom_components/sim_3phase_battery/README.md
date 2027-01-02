@@ -11,7 +11,7 @@
 
 BatteryLabs simulates a **physical home battery system made up of Victron MultiPlus-II inverters and Pylontech lithium batteries** — based on real datasheet values. The integration reads your P1 meter, factors in current and forecast energy prices, and calculates in real time what a battery would do if one were installed.
 
-The result: more than **30 sensors** in your Home Assistant that tell you exactly how your system is performing, how much you're saving, how healthy your (virtual) battery is — and what the smartest action is for the coming hour.
+The result: a focused set of entities in your Home Assistant — modeled after what a real commercial battery/inverter app would show — that tell you exactly how your system is performing, how much you're saving, and what it's doing right now. The full simulation (hardware physics, price optimization, learning) keeps running underneath regardless of how many entities are exposed.
 
 **No battery required to get started.** Simulate first, invest later based on real data.
 
@@ -25,7 +25,7 @@ Most energy plugins just count kWh and stop there. BatteryLabs goes further:
 The simulation is based on the official datasheets from Victron and Pylontech. The inverter derates at high temperatures. The battery loses capacity in the cold. Efficiency isn't a fixed 95% but a quadratic curve — because an inverter simply performs differently at 10% load than at full power. This makes the simulation feel like a real installation.
 
 **🧠 A battery that learns**
-The *Smart Pro* mode builds a profile of your consumption pattern over 2 to 4 weeks. Daily routines, weekend behavior, morning peaks and evening peaks — the integration learns them all. From that point on, the battery no longer reacts purely to the P1 meter, but **proactively anticipates what's coming**.
+The integration builds a profile of your consumption pattern over 2 to 4 weeks. Daily routines, weekend behavior, morning peaks and evening peaks — it learns them all. From that point on, the battery no longer reacts purely to the P1 meter, but **proactively anticipates what's coming**. On top of that, a forecast-learning layer compares its own PV and consumption predictions against what actually happened each hour, and keeps correcting itself.
 
 **📈 Price optimization based on real tariff data**
 With a Zonneplan dynamic contract, the integration knows energy prices for the next 48 hours. Cheap hours (night, midday sun), expensive hours (morning and evening peaks) — the system automatically plans when to charge, when to discharge, and when to hold the charge for when it's really needed. Even **negative prices** are recognized: if the grid pays you to consume electricity, the battery charges.
@@ -64,21 +64,24 @@ Configurable from 1 to 16 modules in parallel — from 2.4 kWh to 76.8 kWh. The 
 
 ---
 
-## The four modes
+## The five modes
 
-### 🌿 Eco (Self-consumption)
-The battery follows the P1 meter purely. Solar surplus goes into the battery; as soon as the house draws power, the battery delivers it. Simple, stable, always available.
+BatteryLabs works like a real battery-plus-inverter product: one always-on automatic mode, plus four direct manual overrides for when you want to take the planner out of the loop temporarily.
 
-### ⚡ Smart (Dynamic)
-Reacts intelligently to instantaneous consumption per phase. The battery balances per phase and minimizes grid import — without looking ahead.
+### ⚡ Automatisch (Automatic)
+The normal, always-on mode. Combines your consumption profile, PV production forecast, and (if configured) hourly price data into a continuously-updated **optimal plan**, computed by the dynamic-programming optimizer. As of 6.0.0, that plan is the single source of truth: the live dispatch loop (which runs every few seconds on your P1 data) simply executes whatever the plan says for the current step — charge from the grid, discharge to sell, cover self-consumption, or hold — there's no separate live decision logic anymore. Solar surplus is the one exception and always takes priority: charging on free PV production happens regardless of what the plan says. Self-consumption discharge is phase-saldering-aware — it only discharges on phases that are actually importing, in proportion to their share of the total import, never past that phase's own inverter limit. Selling (the DP's most expensive block) now respects a hard reserve floor — `max(min_soc + 10%, sell_reserve_soc)` — as a guard against SoC drift versus the planned trajectory. While the learning profile is still young (first 2 weeks), planning leans more on simple price arbitrage; it automatically leans more heavily on your learned consumption pattern as more data comes in, and is fully reliable after 4 weeks. You can track progress via the *Learning Profile Progress* sensor.
 
-### 🔋 Full Charge (Force)
-The battery charges to 100% as fast as possible. Handy for when a power outage is expected, or if you manually want to build up a full charge.
+### 🏠 Eigenverbruik (Self-consumption only)
+Manual override: solar surplus charging plus phase-saldering-aware self-consumption discharge, same mechanics as `auto`, but the DP plan is ignored entirely — no grid charging, no deliberate selling. Discharges down to `min_soc + 2%`.
 
-### 🤖 Smart Pro (Predictive)
-The most intelligent mode. Combines your consumption profile, PV production forecast, and Zonneplan's hourly prices into a **24-hour plan**. The integration independently decides when to charge, when to discharge, when to wait — with the sole goal of maximizing self-consumption and minimizing energy costs.
+### 💶 Alleen Ontladen / Verkopen (Discharge/sell only)
+Manual override: solar surplus charging plus forced full discharge (house load and export both, same as the DP's `DISCHARGE_SELL` behavior) down to `max(min_soc + 10%, sell_reserve_soc)`. No grid charging, and not price-gated — you've already decided to sell.
 
-> **Note:** Smart Pro needs a learning period of at least 2 weeks. During that time, the integration automatically runs in Smart Dynamic mode. After 4 weeks the profile is fully reliable. You can track progress via the *Learning Profile Progress* sensor.
+### 🔋 Noodlading (Volladen) — Force charge
+The battery charges to 100% as fast as possible. Handy for when a power outage is expected, or if you manually want to build up a full charge. Switch back to Automatisch when you're done.
+
+### ⏸ Vasthouden (Hold)
+Freezes charging and discharging completely — including solar surplus, the one thing every other mode always lets through. Only the always-on safety layer (fuse protection, battery heater, dt-gap transparency) keeps running.
 
 ---
 
@@ -100,6 +103,8 @@ Copy the `sim_3phase_battery` folder to your Home Assistant configuration direct
 ├── button.py
 ├── config_flow.py
 ├── const.py
+├── dp_optimizer.py
+├── forecast_learning.py
 ├── hardware_profiles.py
 ├── manifest.json
 ├── select.py
@@ -116,91 +121,80 @@ Go to **Settings → Devices & Services → Add Integration** and search for *Ba
 
 ### Step 4 — Configure
 
-Fill in the form:
+A short, 4-step wizard — no hardware degree needed:
 
-**P1 sensors**
-Assign the import and export sensor for each phase. These are typically sensors from your DSMR or Smart Meter integration in kW.
+**1. Sensors**
+Assign the import and export sensor for each phase (typically from your DSMR or Smart Meter integration, in kW). A temperature sensor is optional (defaults to 20°C if left out).
 
-**Environment**
-- *Price sensor* — the sensor providing the current energy price in €/kWh
-- *Temperature sensor* — an outdoor or indoor temperature sensor
-
-**Hardware**
+**2. Hardware**
 - *Battery model* — choose the Pylontech model closest to your situation
 - *Number of modules* — how many modules in parallel (1–16)
 - *Inverter model* — choose the Victron MultiPlus-II model
-
-**Settings**
 - *Minimum SoC* — the lower bound for discharging (recommended: 10%)
-- *Update interval* — how often the simulation is calculated, in seconds (default: 5s)
-- *System cost* — the purchase value of the system in euros, for ROI calculation
+- *System cost* — optional purchase value of the system in euros, for ROI calculation (0 = skip ROI)
 
-**Smart Pro (optional)**
-- *Zonneplan sensor* — the sensor with the `forecast` attribute for hourly prices
-- *PV present* — enable if you have solar panels
-- *Forecast.solar sensor* — the sensor with the expected daily production in kWh
+**3. Energy**
+- *Price sensor* — optional. If it has an hourly `forecast` attribute (tested with Zonneplan), the optimizer automatically plans on real price differences; without one, or whenever it has no usable value, the system simply uses the fixed price below
+- *Fixed price* — your €/kWh rate, used whenever there's no live forecast to plan on
+- *Feed-in tariff* — what unvalued solar surplus is worth, in €/kWh
+
+**4. Solar**
+- *Forecast.solar sensor* — optional. Leave empty if you have no panels; fill it in to get real hourly PV forecasts instead of the Gaussian-curve estimate
 
 ---
 
 ## Sensors & entities
 
-After installation, all entities appear under one device: **BatteryLabs Systeem**.
+After installation, all entities appear under one device: **BatteryLabs Systeem**. Only what a
+sealed commercial battery/inverter product (Tesla Powerwall, Sigenergy, AlphaESS-style) would
+expose is visible by default:
 
-### Battery
-| Sensor | Description |
-|---|---|
-| SoC | State of charge in % — with attributes about capacity and temperature correction |
-| State of Health | Battery health in % — declines slowly as cycles accumulate |
-| Batterij Cycli | Number of equivalent full charge cycles |
-| Batterij Temperatuur | Simulated cell temperature |
-| Tijd tot Leeg | At the current discharge rate: how long the charge will last |
-| Tijd tot Vol | At the current charge rate: how long a full charge takes |
-| DC Spanning | Realistic LFP voltage based on current SoC |
-| DC Stroom | Current charge or discharge current |
-| Round Trip Efficiency | Actually measured efficiency across all cycles |
-| Health Check | Textual status message from the BMS |
-
-### Power & energy
-| Sensor | Description |
-|---|---|
-| Batterij Vermogen Totaal | Total battery power in W (positive = charging) |
-| Inverter L1/L2/L3 Vermogen | Power per phase |
-| P1 Werkelijk Totaal | Current grid usage before battery correction |
-| Netto P1 Totaal/L1/L2/L3 (Sim) | Simulated grid usage with battery |
-| Zon naar Batterij | How much PV surplus goes into the battery |
-| Zon naar Net | How much PV surplus is fed back to the grid |
-| Batterij Geladen/Ontladen Totaal | Energy counters in kWh |
-
-### Finance
-| Sensor | Description |
-|---|---|
-| Besparing Totaal | Total savings in € — with break-even progress as an attribute |
-| ROI Percentage | Payback percentage based on system cost |
-| Verwachte Besparing 24h | Estimated savings from the current Smart Pro plan |
-
-### Smart Pro
-| Sensor | Description |
-|---|---|
-| Plan Actie Huidig Uur | What the optimizer is doing right now and why (incl. price as attribute) |
-| Plan SoC Doel | The target charge level for this hour |
-| Volgende Actie | What's planned for the next hour |
-| PV Verwacht Vandaag | Total PV production expected today in kWh |
-| SoH Degradatie Rate | Current degradation rate in % per month |
-| Leerprofiel Voortgang | 0–100% progress of the learning process |
-
-### Status & control
+### Visible by default
 | Entity | Description |
 |---|---|
+| SoC | State of charge in % — with attributes about capacity and temperature correction |
+| Batterij Vermogen Totaal | Total battery power in W (positive = charging) |
+| State of Health | Battery health in % — declines slowly as cycles accumulate |
+| Tijd tot Leeg | At the current discharge rate: how long the charge will last |
+| Tijd tot Vol | At the current charge rate: how long a full charge takes |
+| Besparing Totaal | Total savings in € — with break-even progress as an attribute |
+| ROI Percentage | Payback percentage based on system cost |
 | Systeem Status | Charging / Discharging / Standby |
-| Inverter L1/L2/L3 Status | Status per phase |
-| BatteryLabs Strategie | Dropdown to select the mode |
-| Reset Leerprofiel | Button to restart the learning process |
+| BatteryLabs Strategie (select) | Mode control: Automatisch / Eigenverbruik / Alleen Ontladen-Verkopen / Noodlading (Volladen) / Vasthouden |
+
+### Hidden, but still live (used by the dashboard cards)
+These exist purely to back the included Lovelace cards below — they keep updating in the
+background and can be unhidden via **Settings → Devices & Services → Entities** → search
+"BatteryLabs" if you want them for your own dashboards or automations:
+
+| Entity | Description |
+|---|---|
+| Actie Nu / Actie Reden | What the system is doing right now and why |
+| Plan Actie Huidig Uur | What the optimizer plans for the current hour (incl. price/forecast attributes) |
+| Plan SoC Doel | The target charge level for this hour |
+| Volgende Actie | What's planned for the next hour |
+| Verwachte Besparing 24h | Estimated savings from the current optimizer plan |
+| PV Verwacht Vandaag | Total PV production expected today in kWh |
+| Restcapaciteit | Remaining usable energy above your minimum SoC |
+| Huisreserve SoC | Dynamic floor protecting household consumption from being sold off |
+| Reset Leerprofiel (button) | Restarts the learning process |
+
+### Removed entirely as of 5.0.0 / 6.0.0
+Everything else from earlier versions — DC current/voltage, per-phase inverter power/temperature/
+status, cycle count, round-trip efficiency, health-check text, P1/netto-P1 sim values, solar-to-
+battery/grid split, forecast-learning accuracy/summary, SoH degradation rate, day-spread/arbitrage/
+DP-cost diagnostics, and learning-profile progress — is **gone**, not just hidden. As of 6.0.0 the
+advisor/score engine (`score_*`/`advies_*`, both v1 and v2) and the separate live-dispatch block-
+search/price-classification logic are gone from the code itself, not just from the entity list —
+the DP optimizer's plan is now the only thing driving dispatch (see "The two modes" above).
 
 ---
 
 ## Understanding the learning process
 
-The *Learning Profile Progress* sensor is your window into how smart the integration has become.
+There's no longer a dedicated "Learning Profile Progress" entity (removed in 5.0.0, along with the
+other diagnostic sensors) — the learning still happens the same way internally, it's just not
+exposed as a number to watch. Roughly:
 
 ```
 0% ──────── 50% ─────────────── 100%
@@ -208,7 +202,7 @@ The *Learning Profile Progress* sensor is your window into how smart the integra
   ~2 weeks   2–4 weeks           4+ weeks
 ```
 
-While learning, the integration automatically runs in Smart Dynamic mode — so you don't miss out on anything. Once 50% is reached (all 168 day×hour combinations seen for at least 2 weeks), Smart Pro activates. After 4 weeks the profile is reliable enough for optimal planning.
+While learning, the optimizer leans more on simple price arbitrage — so you don't miss out on anything. Once 50% is reached (all 168 day×hour combinations seen for at least 2 weeks), the learned consumption profile starts carrying real weight in the plan. After 4 weeks the profile is reliable enough for fully optimal planning.
 
 **When should you reset?**
 - After a major change to your daily routine
@@ -264,14 +258,11 @@ automation:
 **Does this affect my real installation?**
 No. BatteryLabs is a pure simulation — it only reads sensor data and writes to Home Assistant entities. No hardware is controlled.
 
-**I don't have a Zonneplan contract. Does it still work?**
-Yes, fully. Choose *Fixed rate* as the contract type during installation and enter your kWh price. The Smart Pro optimizer then uses time blocks (night/morning peak/day/evening peak) instead of hourly prices to decide when to charge and discharge. You still fully benefit from the learning process, the PV forecast, and all sensors. The time blocks are also configurable if your household follows a different daily pattern than the default.
+**I don't have a dynamic energy contract. Does it still work?**
+Yes, fully. Just leave the price-sensor field empty during setup (or fill in a sensor without an hourly forecast) and enter your fixed kWh price instead. The optimizer then plans purely on your consumption profile and PV forecast rather than hourly price differences — there's no separate "contract type" choice to make, the system detects automatically whether it has a usable price forecast and falls back to your fixed price when it doesn't. You still fully benefit from the learning process, the PV forecast, and all sensors.
 
-**What's the difference between a dynamic and a fixed contract with Smart Pro?**
-With a dynamic contract, the optimizer steers on actual hourly price differences — up to a 60–70% difference between the cheapest and most expensive hour. With a fixed contract, the optimizer steers on time patterns: night and off-peak are "cheap," morning and evening peaks are "expensive." The effect is the same: the battery charges when it's smart to and discharges when needed. Savings are somewhat lower since there's no real price arbitrage, but the self-consumption and avoided-grid-import savings are identical.
-
-**I don't have solar panels. Does Smart Pro still make sense?**
-Absolutely. Without PV, the integration optimizes purely based on the consumption profile and tariff differences. On a dynamic contract there's always a 30–60% difference between the cheapest and most expensive hour of the day.
+**I don't have solar panels. Does it still make sense?**
+Absolutely. Without PV, the integration optimizes purely based on the consumption profile and (if configured) price differences. On a dynamic contract there's typically a 30–60% difference between the cheapest and most expensive hour of the day.
 
 **How accurate are the savings?**
 Savings are calculated based on actual avoided grid import × the actual price at that moment. This is a conservative, realistic calculation — not marketing numbers.
@@ -289,10 +280,12 @@ The integration expects kW. Create a `template sensor` in HA that divides the va
 ### Files
 | File | Function |
 |---|---|
-| `hardware_profiles.py` | Datasheet profiles for Pylontech & Victron |
-| `sensor.py` | Coordinator, simulation logic, all sensors |
+| `hardware_profiles.py` | Datasheet profiles for Pylontech & Victron, incl. degradation-per-cycle model and SoC-dependent charge taper |
+| `sensor.py` | Coordinator, simulation logic, all sensors — live dispatch directly executes the DP plan |
+| `dp_optimizer.py` | Dynamic-programming planner (wear-cost based, hour or quarter-hour resolution); each step's result also carries the dispatch mode (`CHARGE_GRID`/`DISCHARGE_SELL`/`SELF_CONSUME`/`IDLE`) that the live loop executes |
+| `forecast_learning.py` | EMA self-correction of PV/consumption predictions vs. reality |
 | `config_flow.py` | Configuration form (setup & edit) |
-| `select.py` | Strategy dropdown |
+| `select.py` | Mode dropdown (5 modes, see "The five modes" above) |
 | `button.py` | Reset learning profile button |
 | `const.py` | All constants and threshold values |
 
@@ -305,6 +298,8 @@ The integration writes two files to your HA config directory:
 ### Version history
 | Version | Highlights |
 |---|---|
+| 6.0.0 | DP optimizer becomes the single source of dispatch truth — the separate live block-search/price-classification logic is removed, live dispatch now executes the DP plan's per-step mode directly. Phase-saldering-aware self-consumption (discharge distributed only over importing phases, proportional to import share, capped per phase). Discharge ramping (not just charge). SoC-dependent charge taper above 85%. `contract_type` and the advisor/score engine code removed entirely. Missed-update gaps (e.g. HA restarts) are now logged and counted instead of silently clipped. Two modes become five: `Eigenverbruik` and `Alleen Ontladen / Verkopen` (manual overrides with no DP involvement) and `Vasthouden` (freezes everything, including solar surplus) join `Automatisch` and `Noodlading (Volladen)`. `sell_reserve_soc` (already configurable, previously unused) is now an active reserve floor for selling, in both the new discharge-only mode and the DP's own sell block. |
+| 5.0.0 | Simplified to two modes (Automatisch/Noodlading), economic wear-cost optimizer (replacing the manual cycle budget), real hourly forecast.solar PV data with self-correcting forecast learning, entity set trimmed to a generic-commercial-system level (most diagnostic sensors removed entirely; a handful stay hidden to back the included dashboard cards) |
 | 4.0.0 | Smart Pro optimizer, learning process, hardware profiles, attribute layer |
 | 3.0.0 | Bug fixes, async I/O, per-phase sim_p sensors, cleanup on unload |
 | 2.0.0 | 3-phase support, financial sensors, thermal model |

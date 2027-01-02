@@ -1,5 +1,5 @@
 from homeassistant.components.select import SelectEntity
-from .const import DOMAIN, ALL_MODES, MODE_SMART
+from .const import DOMAIN, ALL_MODES, MODE_AUTO
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
     async_add_entities([BatteryModeSelect(config_entry)])
@@ -10,7 +10,7 @@ class BatteryModeSelect(SelectEntity):
         self._attr_name = "BatteryLabs Strategie"
         self._attr_unique_id = f"{config_entry.entry_id}_mode"
         self._attr_options = ALL_MODES
-        self._attr_current_option = MODE_SMART
+        self._attr_current_option = MODE_AUTO
 
     async def async_added_to_hass(self) -> None:
         # Herstel de actieve modus uit de coordinator (die mode naar schijf
@@ -35,5 +35,5 @@ class BatteryModeSelect(SelectEntity):
             "name": "BatteryLabs Systeem",
             "manufacturer": "BatteryLabs",
             "model": "Smart 3-Phase Simulator",
-            "sw_version": "4.0.0",
+            "sw_version": "6.0.0",
         }

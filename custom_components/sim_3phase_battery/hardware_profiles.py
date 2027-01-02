@@ -10,6 +10,11 @@ Geen logica in dit bestand — alleen pure datastructuren.
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
+# LFP CV-taper (zie max_charge_power_w): boven dit SoC-percentage daalt het
+# laadvermogen lineair naar SOC_TAPER_MIN_FACTOR bij 100%.
+SOC_TAPER_START_PCT = 85.0
+SOC_TAPER_MIN_FACTOR = 0.20
+
 
 # ---------------------------------------------------------------------------
 # Pylontech US-serie
@@ -95,16 +100,24 @@ class PylontechProfile:
                 return f0 + t * (f1 - f0)
         return 1.0
 
-    def max_charge_power_w(self, modules: int, temp_c: float = 25.0) -> float:
+    def max_charge_power_w(self, modules: int, temp_c: float = 25.0, soc: float = 50.0) -> float:
         """
         Maximaal laadvermogen in W voor het gehele battrijpakket.
-        Begrensd door aanbevolen stroom × spanning × modules.
+        Begrensd door aanbevolen stroom × spanning × modules, met een
+        CV-taper boven SOC_TAPER_START_PCT: een echte lader duwt niet met
+        vol vermogen door tot de batterij vol is -- het vermogen zakt
+        lineair naar SOC_TAPER_MIN_FACTOR bij 100% SoC.
         Laden geblokkeerd onder minimale laadtemperatuur.
         """
         if temp_c < self.temp_charge_min_c:
             return 0.0
         v = self.voltage_at_soc(0.5)  # Middenspanning als conservatieve schatting
-        return self.current_recommended_a * v * modules
+        p_max = self.current_recommended_a * v * modules
+        if soc > SOC_TAPER_START_PCT:
+            t = min(1.0, (soc - SOC_TAPER_START_PCT) / (100.0 - SOC_TAPER_START_PCT))
+            taper_factor = 1.0 - t * (1.0 - SOC_TAPER_MIN_FACTOR)
+            p_max *= taper_factor
+        return p_max
 
     def max_discharge_power_w(self, modules: int, temp_c: float = 25.0) -> float:
         """Maximaal ontlaadvermogen in W voor het gehele batterijpakket."""

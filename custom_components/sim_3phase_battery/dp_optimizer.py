@@ -3,23 +3,42 @@ BatteryLabs 3-Phase -- DP Optimizer
 
 Vervangt de greedy prioriteitsketen-heuristiek in _build_plan() door een
 exact-optimale dynamic-programming-oplossing over de volledige forecast-
-horizon (typisch 24-34 uur, afhankelijk van wat Zonneplan levert).
+horizon (typisch 24-96 stappen, afhankelijk van de brondata-resolutie).
 
 Waarom DP i.p.v. LP/scipy: scipy is niet beschikbaar op een standaard HAOS-
 installatie. DP is hier bovendien geschikter dan lineair programmeren omdat
-de SoC-grenzen en het energiebudget natuurlijke discrete constraints zijn en
-de actieruimte (laad/ontlaad-vermogen) toch al gediscretiseerd wordt.
+de SoC-grenzen natuurlijke discrete constraints zijn en de actieruimte
+(laad/ontlaad-vermogen) toch al gediscretiseerd wordt.
 
-Toestandsruimte: (uur, SoC-niveau, resterend energiebudget). Voor elke
-toestand wordt achterwaarts (van het einde van de horizon terug naar nu) de
-minimale totale netkosten berekend, en de bijbehorende optimale actie
-opgeslagen. Dit garandeert een global optimum binnen de gekozen resolutie --
-geen lokale val zoals bij een prioriteitsketen die per uur losse beslissingen
-neemt zonder vooruit te kijken.
+Toestandsruimte: (stap, SoC-niveau). Voor elke toestand wordt achterwaarts
+(van het einde van de horizon terug naar nu) de minimale totale netkosten
+berekend, en de bijbehorende optimale actie opgeslagen. Dit garandeert een
+global optimum binnen de gekozen resolutie.
 
-Rekentijd bij productie-resolutie (1% SoC-stap, 1 kW actie-stap, 34 uur):
-circa 2 seconden op een moderne NUC. Wordt aangeroepen vanuit update_slow(),
-dus dit blokkeert de realtime (1s) cyclus niet.
+Slijtagekosten i.p.v. een hard cyclusbudget: elke ontlaadactie krijgt een
+economische slijtagekost (wear_coeff_eur * dod_fractie^2) die de aanroeper
+afleidt uit de daadwerkelijke batterij-vervangingswaarde en cycluslevensduur
+(zie BatteryCoordinator._build_plan_dp). Zo cyclet de optimizer vanzelf
+minder bij kleine prijsspreads en meer bij grote -- zonder een handmatig
+geplafonneerd cyclusbudget. Dit elimineert ook de budget-dimensie uit de
+toestandsruimte, wat de DP flink versnelt (minder dimensies om te doorzoeken).
+
+Tijdresolutie: prices_eur mag zowel uur- als kwartierdata bevatten. De
+step_hours-parameter geeft aan hoeveel klokuren 1 stap beslaat (1.0 =
+uurprijzen, 0.25 = kwartierprijzen). house_load_kwh en pv_surplus_kwh moeten
+door de aanroeper al geschaald zijn naar energie per stap.
+
+Eén waarheidsbron voor dispatch: elke DPResult draagt naast de rauwe
+action_kwh/target_soc ook een target_mode (IDLE/CHARGE_GRID/DISCHARGE_SELL/
+SELF_CONSUME) en een soc_floor/soc_ceiling-band. De live regelaar
+(BatteryCoordinator.handle_p1_update) voert dit per stap uit in plaats van
+zelf een los goedkoop/duur-blok te zoeken -- target_mode is dus de enige
+plek waar die classificatie gebeurt.
+
+Kosten per stap: wat per saldo van het net komt kost de inkoopprijs, wat het
+net op gaat levert de terugleverprijs van die stap op. Stroom die aan het eind
+van de horizon over is, telt voor de laagste inkoopprijs uit de horizon --
+anders zou de planner die voor elk bedrag boven nul verkopen.
 """
 from __future__ import annotations
 
@@ -31,15 +50,27 @@ _LOGGER = logging.getLogger(__name__)
 
 INF = float("inf")
 
+# Dode-band in kWh per stap: action_kwh binnen deze marge rond 0 telt als
+# IDLE i.p.v. een piepklein laad/ontlaad-"actie" dat alleen afrondingsruis is.
+ACTION_DEADBAND_KWH = 0.02
+
+MODE_IDLE = "IDLE"
+MODE_CHARGE_GRID = "CHARGE_GRID"
+MODE_DISCHARGE_SELL = "DISCHARGE_SELL"
+MODE_SELF_CONSUME = "SELF_CONSUME"
+
 
 @dataclass
 class DPResult:
-    """Een regel van de geoptimaliseerde planning voor een specifiek uur."""
+    """Een regel van de geoptimaliseerde planning voor een specifieke stap."""
     hour_offset: int
     price_eur: float
     action_kwh: float
     target_soc: float
     sustainability_score: float
+    target_mode: str = MODE_IDLE
+    soc_floor: float = 0.0
+    soc_ceiling: float = 0.0
 
 
 def _states(lo: float, hi: float, step: float) -> list:
@@ -47,22 +78,41 @@ def _states(lo: float, hi: float, step: float) -> list:
     return [lo + i * step for i in range(n)]
 
 
-def _snap(value: float, lo: float, step: float, n: int) -> int:
-    idx = round((value - lo) / step)
-    return max(0, min(n - 1, idx))
+def _value_at(row: list, soc: float, lo: float, step: float) -> float:
+    """Toekomstige kosten bij een SoC tussen twee niveaus in. Afronden op het
+    dichtstbijzijnde niveau zou een kleine ontlading (minder dan een half
+    niveau per kwartier) gratis maken. Buiten de grenzen loopt de lijn door,
+    zodat stroom boven max_soc niet als waardeloos wordt weggedaan."""
+    if len(row) == 1:
+        return row[0]
+    pos = (soc - lo) / step
+    i = max(0, min(int(pos), len(row) - 2))
+    return row[i] + (row[i + 1] - row[i]) * (pos - i)
 
 
 def solve(
     prices_eur, house_load_kwh, sustainability, start_soc, cap_kwh, eta,
-    max_power_kw, min_soc, max_soc, cycle_budget_per_day, pv_surplus_kwh=None,
-    feed_in_price_eur=0.0, sustainability_weight=0.0, soc_step=1.0, budget_step=1.0, action_step_kw=1.0,
+    max_power_kw, min_soc, max_soc, wear_coeff_eur=0.0, pv_surplus_kwh=None,
+    feed_in_eur=None, sustainability_weight=0.0, soc_step=1.0, action_step_kw=1.0,
+    step_hours=1.0,
 ):
     """
-    Lost de optimale laad/ontlaad-planning op over len(prices_eur) uren.
+    Lost de optimale laad/ontlaad-planning op over len(prices_eur) stappen.
+
+    wear_coeff_eur: slijtagekost in euro voor één volledige cyclus (dod=1.0)
+    van het hele batterijpakket. De kost voor een actie schaalt kwadratisch
+    met de ontladingsdiepte van die stap (wear_coeff_eur * dod^2), passend
+    bij het degradatiemodel in hardware_profiles.PylontechProfile.
 
     sustainability_weight: 0.0 = puur financieel optimaliseren, > 0 geeft een
     kleine kostenkorting bij hogere sustainability_score, als tie-breaker
-    tussen anders vergelijkbare uren (nooit dominant over de prijs zelf).
+    tussen anders vergelijkbare stappen (nooit dominant over de prijs zelf).
+
+    step_hours: duur van 1 stap in prices_eur, in klokuren (1.0 = uurprijzen,
+    0.25 = kwartierprijzen).
+
+    feed_in_eur: terugleverprijs per stap, even lang als prices_eur (None =
+    teruglevering levert niets op).
 
     Retourneert (planning, verwachte_totale_kosten_eur).
     """
@@ -71,108 +121,96 @@ def solve(
     if n_hours == 0:
         return [], 0.0
 
-    horizon_kwh = cycle_budget_per_day * cap_kwh * (n_hours / 24.0)
-
     soc_states = _states(min_soc, max_soc, soc_step)
     n_soc = len(soc_states)
-    budget_states = _states(0.0, horizon_kwh, budget_step)
-    n_budget = len(budget_states)
 
     actions_kw = [
         i * action_step_kw
         for i in range(int(-max_power_kw / action_step_kw), int(max_power_kw / action_step_kw) + 1)
     ]
 
-    value = [[[INF] * n_budget for _ in range(n_soc)] for _ in range(n_hours + 1)]
-    policy = [[[0.0] * n_budget for _ in range(n_soc)] for _ in range(n_hours)]
-    for si in range(n_soc):
-        for bi in range(n_budget):
-            value[n_hours][si][bi] = 0.0
-
+    feed_in = feed_in_eur or [0.0] * n_hours
+    surplus = pv_surplus_kwh or [0.0] * n_hours
     max_sust = max(sustainability) if sustainability and max(sustainability) > 0 else 1.0
 
-    for h in range(n_hours - 1, -1, -1):
-        price = prices_eur[h]
-        load_kwh = house_load_kwh[h] if h < len(house_load_kwh) else 0.3
+    def net_cost(h, action_kwh, price):
+        """(kosten, kWh per saldo van het net) van deze actie in stap h."""
+        grid_kwh = house_load_kwh[h] - surplus[h] + (action_kwh / eta if action_kwh > 0 else action_kwh * eta)
+        return grid_kwh * (price if grid_kwh > 0 else feed_in[h]), grid_kwh
+
+    def step_soc(soc, action_kwh):
+        return soc + (action_kwh * eta if action_kwh > 0 else action_kwh / eta) / cap_kwh * 100
+
+    def best(h, soc):
+        """Goedkoopste actie in stap h vanaf deze SoC: (kosten, actie)."""
         sust = (sustainability[h] / max_sust) if h < len(sustainability) else 0.0
-        surplus_kwh = pv_surplus_kwh[h] if pv_surplus_kwh and h < len(pv_surplus_kwh) else 0.0
-        effective_price = price * (1.0 - sustainability_weight * sust)
+        price = prices_eur[h] * (1.0 - sustainability_weight * sust)
+        # Naast de vaste vermogensstappen ook precies het eigen huis dekken.
+        cover = min(max(0.0, house_load_kwh[h] - surplus[h]) / eta, max_power_kw * step_hours)
+        found = (INF, 0.0)
+        for action_kwh in [kw * step_hours for kw in actions_kw] + [-cover]:
+            new_soc = step_soc(soc, action_kwh)
+            if (action_kwh < 0 and new_soc < min_soc - 1e-6) or (action_kwh > 0 and new_soc > max_soc + 1e-6):
+                continue
+            total = net_cost(h, action_kwh, price)[0] + _value_at(value[h + 1], new_soc, min_soc, soc_step)
+            if action_kwh < 0:
+                total += wear_coeff_eur * (abs(action_kwh) / cap_kwh) ** 2
+            if total < found[0]:
+                found = (total, action_kwh)
+        return found
 
+    left_eur = max(0.0, min(prices_eur))
+    value = [[0.0] * n_soc for _ in range(n_hours)]
+    value.append([-(soc - min_soc) / 100 * cap_kwh * left_eur for soc in soc_states])
+    policy = [[0.0] * n_soc for _ in range(n_hours)]
+    for h in range(n_hours - 1, -1, -1):
         for si, soc in enumerate(soc_states):
-            for bi, budget_left in enumerate(budget_states):
-                best_cost = INF
-                best_action = 0.0
-                for action_kwh in actions_kw:
-                    energy_delta = abs(action_kwh)
-                    if energy_delta > budget_left + 1e-9:
-                        continue
-
-                    if action_kwh > 0:
-                        new_soc = soc + (action_kwh * eta / cap_kwh) * 100
-                        grid_extra = action_kwh / eta
-                    else:
-                        new_soc = soc + (action_kwh / eta / cap_kwh) * 100
-                        grid_extra = action_kwh * eta
-
-                    if new_soc < min_soc - 1e-6 or new_soc > max_soc + 1e-6:
-                        continue
-
-                    new_si = _snap(new_soc, min_soc, soc_step, n_soc)
-                    new_bi = _snap(budget_left - energy_delta, 0.0, budget_step, n_budget)
-
-                    house_net_kwh = load_kwh + grid_extra
-                    unabsorbed_surplus = max(0.0, surplus_kwh - max(0.0, action_kwh))
-                    step_cost = house_net_kwh * effective_price
-                    step_cost += unabsorbed_surplus * max(0.0, effective_price - feed_in_price_eur)
-
-                    future_cost = value[h + 1][new_si][new_bi]
-                    if future_cost == INF:
-                        continue
-                    total = step_cost + future_cost
-                    if total < best_cost:
-                        best_cost = total
-                        best_action = action_kwh
-
-                value[h][si][bi] = best_cost
-                policy[h][si][bi] = best_action
+            value[h][si], policy[h][si] = best(h, soc)
 
     soc = start_soc
-    budget_left = horizon_kwh
     total_cost = 0.0
     results = []
 
     for h in range(n_hours):
-        si = _snap(soc, min_soc, soc_step, n_soc)
-        bi = _snap(budget_left, 0.0, budget_step, n_budget)
-        action_kwh = policy[h][si][bi]
-
+        _, action_kwh = best(h, soc)
+        soc_before = soc
         price = prices_eur[h]
-        load_kwh = house_load_kwh[h] if h < len(house_load_kwh) else 0.3
         sust = sustainability[h] if h < len(sustainability) else 0.0
-
-        if action_kwh > 0:
-            new_soc = soc + (action_kwh * eta / cap_kwh) * 100
-            grid_extra = action_kwh / eta
-        else:
-            new_soc = soc + (action_kwh / eta / cap_kwh) * 100
-            grid_extra = action_kwh * eta
-        new_soc = max(min_soc, min(max_soc, new_soc))
-
-        total_cost += (load_kwh + grid_extra) * price
-        surplus_kwh_fwd = pv_surplus_kwh[h] if pv_surplus_kwh and h < len(pv_surplus_kwh) else 0.0
-        unabsorbed_fwd = max(0.0, surplus_kwh_fwd - max(0.0, action_kwh))
-        total_cost += unabsorbed_fwd * max(0.0, price - feed_in_price_eur)
-        budget_left = max(0.0, budget_left - abs(action_kwh))
+        new_soc = step_soc(soc, action_kwh)
+        cost, grid_kwh = net_cost(h, action_kwh, price)
+        total_cost += cost
         soc = new_soc
+
+        if action_kwh > ACTION_DEADBAND_KWH:
+            target_mode = MODE_CHARGE_GRID
+        elif action_kwh < 0:
+            target_mode = MODE_DISCHARGE_SELL if grid_kwh < -ACTION_DEADBAND_KWH else MODE_SELF_CONSUME
+        else:
+            target_mode = MODE_IDLE
+
+        soc_margin = soc_step / 2.0
+        soc_floor = max(min_soc, min(soc_before, new_soc) - soc_margin)
+        if target_mode == MODE_SELF_CONSUME:
+            # Vraagt het huis meer dan voorspeld, dan mag de batterij door tot de
+            # SoC waarop het plan de stroom liever voor een duurder uur bewaart.
+            for si in range(n_soc - 1, -1, -1):
+                if soc_states[si] > soc_floor:
+                    continue
+                if policy[h][si] >= 0:
+                    break
+                soc_floor = soc_states[si]
+        soc_ceiling = min(max_soc, max(soc_before, new_soc) + soc_margin)
 
         results.append(DPResult(
             hour_offset=h, price_eur=price, action_kwh=action_kwh,
             target_soc=round(soc, 1), sustainability_score=sust,
+            target_mode=target_mode,
+            soc_floor=round(soc_floor, 2), soc_ceiling=round(soc_ceiling, 2),
         ))
 
     elapsed = time.monotonic() - t_start
-    _LOGGER.debug(
-        "BatteryLabs DP-optimizer: %d uur, %d SoC-niveaus, %d budget-niveaus, "
-        "%.2fs, verwachte kosten EUR %.4f", n_hours, n_soc, n_budget, elapsed, total_cost,
+    _LOGGER.info(
+        "BatteryLabs DP-optimizer: %d stappen (%.2fu elk), %d SoC-niveaus, "
+        "%.2fs, verwachte kosten EUR %.4f", n_hours, step_hours, n_soc, elapsed, total_cost,
     )
     return results, total_cost
